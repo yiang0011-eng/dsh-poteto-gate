@@ -1,0 +1,602 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { apply, name, inject } from '../index.js'
+
+async function makeHarness(config, options = {}) {
+  const handlers = new Map()
+  const commands = new Map()
+  let projectionDefinition
+  const llmCalls = []
+  const llm = {
+    stream(request) {
+      llmCalls.push(request)
+      if (typeof options.llmStream === 'function') return options.llmStream(request)
+      return (async function* () {})()
+    },
+  }
+  const ctx = {
+    on(event, handler) {
+      handlers.set(event, handler)
+      return () => {}
+    },
+    effect(fn) {
+      const cleanup = fn()
+      return () => { if (typeof cleanup === 'function') cleanup() }
+    },
+    commands: {
+      register(definition) {
+        commands.set(definition.name, definition)
+        return () => {}
+      },
+    },
+    llm,
+    get(name) { return options.services?.[name] },
+    sessionProjections: {
+      register(definition) {
+        projectionDefinition = definition
+        return Promise.resolve({
+          stateOf(session) {
+            const snap = session?.snapshotEvents?.() ?? []
+            const list = Array.isArray(snap) ? snap : (snap?.events ?? [])
+            let state = definition.init({}, 0)
+            for (const event of list) state = definition.apply(state, event)
+            return state
+          },
+          readerFor(session) { return () => this.stateOf(session) },
+          dispose: async () => {},
+        })
+      },
+    },
+  }
+  await apply(ctx, config)
+  return {
+    handler: (event) => handlers.get(event),
+    command: (commandName) => commands.get(commandName),
+    projection: () => projectionDefinition,
+    llmCalls,
+  }
+}
+
+function ev(seq, type, data = {}) {
+  return { seq, type, data }
+}
+
+function editThenClaim(turn = 1) {
+  return [
+    ev(1, 'turn/start', { turn }),
+    ev(2, 'tool/call', { callId: 'call-1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'call-1', content: [] } }),
+    ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '已完成，修好了。' }] } }),
+  ]
+}
+
+test('exports and registrations', async () => {
+  assert.equal(name, 'dsh-poteto-gate')
+  assert.deepEqual(inject, ['commands', 'sessionProjections', 'llm'])
+  const h = await makeHarness()
+  assert.equal(typeof h.handler('agent/turn-stopping'), 'function')
+  assert.equal(typeof h.handler('tools/pre-execute'), 'function')
+  assert.equal(typeof h.handler('agent/pre-step'), 'function')
+  assert.equal(typeof h.command('poteto')?.handler, 'function')
+  assert.equal(typeof h.projection()?.apply, 'function')
+})
+
+test('evidence gate steers once for edit + claim without verification', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const agent = { session: { id: 's1', snapshotEvents: () => editThenClaim(1) }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /dsh-poteto-gate/)
+  assert.match(steered[0].content[0].text, /验证/)
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1, 'second boundary in the same turn must not nudge again')
+})
+
+test('no nudge when a successful verification follows the edit', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [...editThenClaim(1), ev(5, 'tool/call', { callId: 'call-2', name: 'pwsh', arguments: { command: 'npm test' } }), ev(6, 'tool/result', { message: { isError: false, toolCallId: 'call-2', content: [] } }), ev(7, 'assistant/message', { message: { content: [{ type: 'text', text: '测试通过，已完成' }] } })]
+  const agent = { session: { id: 's2', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('no nudge without a claim, or when the text says it is unverified', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const noClaim = editThenClaim(1).slice(0, 3).concat(ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '我先看一下。' }] } }))
+  const agent = { session: { id: 's3', snapshotEvents: () => noClaim }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+
+  const admits = editThenClaim(2).map(e => e.type === 'assistant/message' ? ev(e.seq, e.type, { message: { content: [{ type: 'text', text: '已完成，但未验证。' }] } }) : e)
+  const agent2 = { session: { id: 's4', snapshotEvents: () => admits }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent: agent2, turn: 2 })
+  assert.equal(steered.length, 0)
+})
+
+test('a failed verification command does not count', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [...editThenClaim(1), ev(5, 'tool/call', { callId: 'call-2', name: 'pwsh', arguments: { command: 'npm test' } }), ev(6, 'tool/result', { message: { isError: true, toolCallId: 'call-2', content: [] } })]
+  const agent = { session: { id: 's5', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+})
+
+test('verification output that reports failures overrides a pass claim and quotes the log', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'call-1', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'call-1', content: [{ type: 'text', text: 'not ok 1 - slugify\n1 failed' }] } }),
+    ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '测试通过，已完成。' }] } }),
+  ]
+  const agent = { session: { id: 's-fail', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  const text = steered[0].content[0].text
+  assert.match(text, /seq 3/)
+  assert.match(text, /not ok 1/)
+  assert.match(text, /失败/)
+})
+
+test('a pass claim with no edit and no verification is nudged', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'assistant/message', { message: { content: [{ type: 'text', text: '测试全部通过。' }] } }),
+  ]
+  const agent = { session: { id: 's-pass', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /没有任何成功的验证命令/)
+})
+
+test('a failed verification followed by a successful one clears the failure', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'call-1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'call-1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'call-2', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'call-2', content: [{ type: 'text', text: 'not ok 1 - slugify\n1 failed' }] } }),
+    ev(6, 'tool/call', { callId: 'call-3', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(7, 'tool/result', { message: { isError: false, toolCallId: 'call-3', content: [{ type: 'text', text: 'tests 15\nfail 0\npass 15' }] } }),
+    ev(8, 'assistant/message', { message: { content: [{ type: 'text', text: '测试通过，已完成。' }] } }),
+  ]
+  const agent = { session: { id: 's-recover', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('a bare done claim with no edit is not nudged', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'assistant/message', { message: { content: [{ type: 'text', text: '已完成，修好了。' }] } }),
+  ]
+  const agent = { session: { id: 's-question', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('reasoning blocks do not count as a claim', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = editThenClaim(1)
+  events[3] = ev(4, 'assistant/message', { message: { content: [{ type: 'reasoning', text: '已完成' }, { type: 'text', text: '' }] } })
+  const agent = { session: { id: 's6', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('bypass gate denies new code that contains a suppression directive', async () => {
+  const h = await makeHarness()
+  const nextResult = { kind: 'allow' }
+  let nextCalls = 0
+  const next = () => { nextCalls++; return nextResult }
+  const result = h.handler('tools/pre-execute')({ name: 'write', arguments: { file_path: 'src/a.ts', content: '// @ts-ignore\nconst x: number = ""' } }, next)
+  assert.equal(result.kind, 'deny')
+  assert.match(result.reason, /dsh-poteto-gate/)
+  assert.equal(nextCalls, 0)
+
+  nextCalls = 0
+  const clean = h.handler('tools/pre-execute')({ name: 'write', arguments: { file_path: 'src/a.ts', content: 'export const x = 1' } }, next)
+  assert.equal(clean, nextResult)
+  assert.equal(nextCalls, 1)
+})
+
+test('bypass gate checks only added text and code paths', async () => {
+  const h = await makeHarness()
+  let nextCalls = 0
+  const next = () => { nextCalls++; return { kind: 'allow' } }
+
+  const editHit = h.handler('tools/pre-execute')({ name: 'edit', arguments: { file_path: 'a.js', old_string: 'x', new_string: 'it.skip("x", () => {})' } }, next)
+  assert.equal(editHit.kind, 'deny')
+
+  const md = h.handler('tools/pre-execute')({ name: 'write', arguments: { file_path: 'notes.md', content: 'example: eslint-disable-next-line' } }, next)
+  assert.deepEqual(md, { kind: 'allow' })
+
+  const patchHit = h.handler('tools/pre-execute')({ name: 'apply_patch', arguments: { input: '*** Begin Patch\n*** Update File: src/a.ts\n+// @ts-nocheck\n*** End Patch' } }, next)
+  assert.equal(patchHit.kind, 'deny')
+  assert.equal(nextCalls, 1)
+})
+
+test('/poteto off disables both gates and /poteto reports counts', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = editThenClaim(1)
+  const agent = { session: { id: 's9', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+
+  const cmd = h.command('poteto')
+  events.push(ev(10, 'command/run', { commandId: 'c1', name: 'poteto', args: ' off' }))
+  const off = cmd.handler({ rawInput: 'off', agent })
+  assert.equal(off.kind, 'success')
+  await h.handler('agent/turn-stopping')({ agent, turn: 2 })
+  assert.equal(steered.length, 1)
+
+  const status = cmd.handler({ rawInput: '', agent })
+  assert.match(status.text, /关闭/)
+  assert.match(status.text, /打回 1/)
+  events.push(ev(11, 'command/run', { commandId: 'c2', name: 'poteto', args: ' on' }))
+  cmd.handler({ rawInput: 'on', agent })
+  cmd.handler({ rawInput: 'reset', agent })
+  assert.match(cmd.handler({ rawInput: '', agent }).text, /打回 0/)
+})
+
+test('potetoGate projection derives enabled from command/run and is per-session state', async () => {
+  const h = await makeHarness()
+  const def = h.projection()
+  assert.equal(def.key, 'potetoGate')
+  assert.equal(def.stateVersion, 1)
+  const initial = def.init({}, 0)
+  assert.equal(initial.enabled, true)
+  const off = def.apply(initial, ev(1, 'command/run', { name: 'poteto', args: ' off' }))
+  assert.equal(off.enabled, false)
+  assert.equal(def.apply(off, ev(2, 'assistant/message', {})), off)
+  assert.equal(def.apply(off, ev(3, 'command/run', { name: 'poteto', args: ' on' })).enabled, true)
+  assert.equal(def.wire.view(off).enabled, false)
+})
+
+test('agent/pre-step translates the first user message through llm.stream', async () => {
+  const requests = []
+  const h = await makeHarness({}, {
+    llmStream: (request) => (async function* () {
+      requests.push(request)
+      yield { type: 'text-delta', text: '目标：修好 slugify。\n完成判据：node --test 全过。' }
+      yield { type: 'finish', reason: 'stop' }
+    })(),
+  })
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我修一下 slugify' }] }
+  const time = { id: 't1', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: '<system-reminder>x</system-reminder>' }] }
+  const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user, time] }))
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。\n完成判据：node --test 全过。')
+  assert.equal(decision.messages[1], time)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].provider, 'magpie')
+  assert.equal(requests[0].model, 'group/test')
+  assert.equal(requests[0].messages[0].content[0].text, '帮我修一下 slugify')
+  assert.equal(requests[0].reasoningEffort, undefined)
+  assert.equal(requests[0].maxTokens, 360)
+})
+
+test('agent/pre-step includes the previous assistant question and options for a short reply', async () => {
+  const requests = []
+  const h = await makeHarness({}, {
+    llmStream: (request) => (async function* () {
+      requests.push(request)
+      yield { type: 'text-delta', text: '已确认：用户选了第 2 项「用远程仓库」。\n目标：用远程仓库。' }
+      yield { type: 'finish', reason: 'stop' }
+    })(),
+  })
+  const prevQuestion = '你选哪个？\n1. 用本地 Magpie（推荐）\n2. 用远程仓库\n如果确认以这个本地 Magpie 为准，我就按约定在新会话里建新项目。'
+  const events = [
+    { seq: 1, type: 'user/message', data: { id: 'u0', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '[土豆姐翻译]\n目标：扫描 21 个插件。\n先问：Magpie 路径是什么？' }] } },
+    { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: prevQuestion }] } } },
+  ]
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '选 2' }] }
+  const payload = { agent: { session: { id: 's1', snapshotEvents: () => events } }, messages: [user], turn: 2, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  assert.equal(requests.length, 1)
+  const sent = requests[0].messages[0].content[0].text
+  assert.match(sent, /你选哪个？/)
+  assert.match(sent, /1\. 用本地 Magpie/)
+  assert.match(sent, /2\. 用远程仓库/)
+  assert.match(sent, /【用户这次的回复】\n选 2/)
+  assert.match(requests[0].system, /已确认/)
+  assert.match(decision.messages[0].content[0].text, /已确认/)
+})
+
+test('agent/pre-step translators only step 1 user messages and can be disabled', async () => {
+  let calls = 0
+  const h = await makeHarness({}, {
+    llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: '目标：x' } })(),
+  })
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话' }] }
+  const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
+  await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  const other = { ...user, source: { kind: 'time-context' } }
+  await h.handler('agent/pre-step')({ ...payload, step: 1, messages: [other] }, async () => ({ kind: 'enter', messages: [other] }))
+  assert.equal(calls, 0)
+
+  const h2 = await makeHarness({ translator: false }, { llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: 'x' } })() })
+  await h2.handler('agent/pre-step')({ ...payload, step: 1 }, async () => ({ kind: 'enter', messages: [user] }))
+  assert.equal(calls, 0)
+})
+
+test('agent/pre-step falls back to the original message when the translation call fails', async () => {
+  const h = await makeHarness({}, {
+    llmStream: () => (async function* () { throw new Error('no llm') })(),
+  })
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话' }] }
+  const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  assert.equal(decision.messages[0], user)
+})
+
+test('client reads the potetoGate projection instead of a status command on mount', () => {
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /useProjection\('potetoGate'\)/)
+  const effect = source.slice(source.indexOf('React.useEffect'))
+  assert.doesNotMatch(effect, /commands\.execute\(sessionId, '\/poteto'/)
+})
+
+function makeAgent(overrides = {}) {
+  const restricted = []
+  const toolNames = ['read', 'write', 'pwsh', 'web_search', 'skill']
+  const tools = {
+    getAll: () => toolNames.map(name => ({ name, description: name + ' tool' })),
+    names: () => ({ restrictable: new Set(toolNames), known: new Set(toolNames) }),
+    restrict(filter) {
+      restricted.push(filter)
+      return () => {
+        const index = restricted.indexOf(filter)
+        if (index >= 0) restricted.splice(index, 1)
+      }
+    },
+  }
+  const agent = {
+    id: 's1',
+    session: { id: 's1', snapshotEvents: () => [] },
+    ctx: { tools },
+    model: { current: () => ({ provider: 'magpie', model: 'group/test' }) },
+    steer: async () => {},
+    restricted,
+    ...overrides,
+  }
+  agent.ctx = { tools, ...(overrides.ctx ?? {}) }
+  return agent
+}
+
+function userMessage(id, text, source = { kind: 'user' }) {
+  return { id, role: 'user', source, content: [{ type: 'text', text }] }
+}
+
+function catalogMessage() {
+  return {
+    id: 'cat1',
+    role: 'user',
+    source: { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'alpha', description: 'A' }, { name: 'beta', description: 'B' }] },
+    content: [{ type: 'text', text: '<system-reminder>\n<available_skills>\n- `alpha`: A\n- `beta`: B\n</available_skills>\n</system-reminder>' }],
+  }
+}
+
+function skillServices() {
+  return {
+    skills: {
+      snapshot: async () => ({
+        skills: [
+          { name: 'alpha', description: 'Alpha skill', invocation: { modelInvocable: true } },
+          { name: 'beta', description: 'Beta skill', invocation: { modelInvocable: true } },
+        ],
+      }),
+    },
+    workingDirectory: { host: () => ({ cwd: 'D:/work' }) },
+  }
+}
+
+async function dynamicHarness(selectorJson) {
+  const requests = []
+  const h = await makeHarness({}, {
+    services: skillServices(),
+    llmStream: (request) => (async function* () {
+      requests.push(request)
+      if (String(request.system || '').includes('工具裁剪器')) {
+        yield { type: 'text-delta', text: typeof selectorJson === 'function' ? selectorJson(request) : selectorJson }
+      } else {
+        yield { type: 'text-delta', text: '目标：修好 slugify。' }
+      }
+    })(),
+  })
+  return { h, requests }
+}
+
+function withMaintenance(agent) {
+  let pending = null
+  agent.inbox = { nextTurn: [] }
+  agent.runMaintenance = (job) => {
+    pending = job(new AbortController().signal)
+    return pending
+  }
+  return () => pending
+}
+
+test('dynamic trim translates once, restricts tools, and trims the skill catalog', async () => {
+  const { h, requests } = await dynamicHarness('{"tools":["read","write","pwsh"],"skills":["alpha"]}')
+  const agent = makeAgent()
+  const pending = withMaintenance(agent)
+  const message = userMessage('u1', '帮我修一下 slugify')
+  agent.inbox.nextTurn.push(message)
+
+  h.handler('agent/inbox/inserted')({ agent, message })
+  await pending()
+
+  assert.equal(requests.length, 2)
+  assert.match(requests[0].system, /提示词翻译器/)
+  assert.match(requests[1].system, /工具裁剪器/)
+  assert.match(requests[1].messages[0].content[0].text, /目标：修好 slugify。/)
+  assert.match(requests[1].messages[0].content[0].text, /- read/)
+  assert.deepEqual(agent.restricted, [{ deny: ['web_search'] }])
+
+  const catalog = catalogMessage()
+  const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalog] }))
+  assert.equal(requests.length, 2, 'the cached translation must be reused on step 1')
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。')
+  assert.deepEqual(decision.messages[1].source.entries, [{ name: 'alpha', description: 'A' }])
+  assert.match(decision.messages[1].content[0].text, /- `alpha`: A/)
+  assert.doesNotMatch(decision.messages[1].content[0].text, /beta/)
+
+  const update = { ...catalogMessage(), id: 'cat2', source: { ...catalogMessage().source, update: true } }
+  const later = await h.handler('agent/pre-step')({ ...payload, step: 2 }, async () => ({ kind: 'enter', messages: [update] }))
+  assert.deepEqual(later.messages, [], 'repeated catalog updates are dropped after step 1')
+})
+
+test('dynamic trim fails open when the selector output is unusable', async () => {
+  const { h, requests } = await dynamicHarness('not json')
+  const agent = makeAgent()
+  const pending = withMaintenance(agent)
+  const message = userMessage('u1', '帮我修一下 slugify')
+  agent.inbox.nextTurn.push(message)
+
+  h.handler('agent/inbox/inserted')({ agent, message })
+  await pending()
+  assert.deepEqual(agent.restricted, [])
+
+  const catalog = catalogMessage()
+  const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalog] }))
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。')
+  assert.equal(decision.messages[1], catalog)
+  const status = h.command('poteto').handler({ rawInput: '', agent })
+  assert.match(status.text, /裁剪 0 次[^\n]*失败 1/)
+})
+
+test('dynamic trim drops the skill catalog when no skill is selected', async () => {
+  const { h, requests } = await dynamicHarness('{"tools":["read"],"skills":[]}')
+  const agent = makeAgent()
+  const pending = withMaintenance(agent)
+  const message = userMessage('u1', '读一下 README')
+  agent.inbox.nextTurn.push(message)
+
+  h.handler('agent/inbox/inserted')({ agent, message })
+  await pending()
+  assert.deepEqual(agent.restricted, [{ deny: ['write', 'pwsh', 'web_search', 'skill'] }])
+
+  const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalogMessage()] }))
+  assert.equal(decision.messages.length, 1)
+  assert.equal(requests.length, 2)
+})
+
+test('relayed subagent tasks are trimmed without being translated', async () => {
+  const { h, requests } = await dynamicHarness('{"tools":["read","pwsh"],"skills":[]}')
+  const agent = makeAgent({ id: 'child', session: { id: 'child', snapshotEvents: () => [] } })
+  const pending = withMaintenance(agent)
+  const message = userMessage('u1', 'Agent lead sent a message: 修好 slugify', { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' })
+  agent.inbox.nextTurn.push(message)
+
+  h.handler('agent/inbox/inserted')({ agent, message })
+  await pending()
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].system, /工具裁剪器/)
+  assert.match(requests[0].messages[0].content[0].text, /Agent lead sent a message/)
+  assert.deepEqual(agent.restricted, [{ deny: ['write', 'web_search', 'skill'] }])
+
+  const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
+  const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalogMessage()] }))
+  assert.equal(requests.length, 1, 'subagent relay tasks are not run through the translator')
+  assert.deepEqual(decision.messages, [message])
+})
+
+test('a later task in the same session keeps the first restriction and does not re-run the selector', async () => {
+  let answer = '{"tools":["read"],"skills":[]}'
+  const requests = []
+  const h = await makeHarness({}, {
+    services: skillServices(),
+    llmStream: (request) => (async function* () {
+      requests.push(request)
+      if (String(request.system || '').includes('工具裁剪器')) yield { type: 'text-delta', text: answer }
+      else yield { type: 'text-delta', text: '目标：x' }
+    })(),
+  })
+  const agent = makeAgent()
+  const pending = withMaintenance(agent)
+  const first = userMessage('u1', '读 README')
+  agent.inbox.nextTurn.push(first)
+  h.handler('agent/inbox/inserted')({ agent, message: first })
+  await pending()
+  assert.equal(agent.restricted.length, 1)
+
+  answer = '{"tools":["read","write"],"skills":["alpha"]}'
+  agent.session = { id: 's1', snapshotEvents: () => [{ type: 'turn/start' }, { type: 'assistant/message' }] }
+  const second = userMessage('u2', '改一下 README')
+  agent.inbox.nextTurn = [second]
+  h.handler('agent/inbox/inserted')({ agent, message: second })
+  assert.equal(agent.restricted.length, 1, 'an existing session keeps its first restriction')
+  assert.deepEqual(agent.restricted[0], { deny: ['write', 'pwsh', 'web_search', 'skill'] })
+  assert.equal(requests.length, 2, 'the selector must not run again for later tasks in the same session')
+})
+
+
+test('cua_run_code and computer-use are filtered out for a non-desktop task but kept for a desktop task', async () => {
+  const cuaServices = () => ({
+    skills: {
+      snapshot: async () => ({
+        skills: [
+          { name: 'computer-use', description: 'CUA', invocation: { modelInvocable: true } },
+          { name: 'alpha', description: 'Alpha', invocation: { modelInvocable: true } },
+        ],
+      }),
+    },
+    workingDirectory: { host: () => ({ cwd: 'D:/work' }) },
+  })
+  const toolNames = ['read', 'write', 'pwsh', 'web_search', 'skill', 'cua_run_code']
+  function makeCuaAgent() {
+    const agent = makeAgent()
+    const restricted = []
+    agent.ctx = { tools: {
+      getAll: () => toolNames.map(name => ({ name, description: name + ' tool' })),
+      names: () => ({ restrictable: new Set(toolNames), known: new Set(toolNames) }),
+      restrict(filter) { restricted.push(filter); return () => {} },
+    } }
+    agent.restricted = restricted
+    return agent
+  }
+  const h = await makeHarness({}, {
+    services: cuaServices(),
+    llmStream: (request) => (async function* () {
+      if (String(request.system || '').includes('工具裁剪器')) yield { type: 'text-delta', text: '{"tools":["read","cua_run_code"],"skills":["computer-use"]}' }
+      else yield { type: 'text-delta', text: '目标：x。' }
+    })(),
+  })
+  const agent = makeCuaAgent()
+  const pending = withMaintenance(agent)
+  const message = userMessage('u1', '读一下 README 里的 slugify 说明')
+  agent.inbox.nextTurn.push(message)
+  h.handler('agent/inbox/inserted')({ agent, message })
+  await pending()
+  assert.equal(agent.restricted.length, 1)
+  assert.ok(agent.restricted[0].deny.includes('cua_run_code'), 'cua_run_code must be denied for a non-desktop task')
+  assert.ok(agent.restricted[0].deny.includes('skill'), 'computer-use skill must be dropped too')
+
+  const agent2 = makeCuaAgent()
+  const pending2 = withMaintenance(agent2)
+  const message2 = userMessage('u2', '帮我截图一下当前桌面窗口')
+  agent2.inbox.nextTurn.push(message2)
+  h.handler('agent/inbox/inserted')({ agent: agent2, message: message2 })
+  await pending2()
+  assert.equal(agent2.restricted.length, 1)
+  assert.ok(!agent2.restricted[0].deny.includes('cua_run_code'), 'a desktop task keeps cua_run_code')
+  assert.ok(!agent2.restricted[0].deny.includes('skill'), 'a desktop task keeps the computer-use skill')
+})

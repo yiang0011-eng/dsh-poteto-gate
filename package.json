@@ -1,0 +1,54 @@
+{
+  "name": "dsh-poteto-gate",
+  "version": "0.5.1",
+  "description": "土豆姐式证据门禁 + 提示词翻译 + 动态工具裁剪：没有新验证，别说已完成。A Poteto-style evidence gate, prompt translator and dynamic tool trimmer for DeepSeek Harness.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yiang0011-eng/dsh-poteto-gate.git"
+  },
+  "homepage": "https://github.com/yiang0011-eng/dsh-poteto-gate#readme",
+  "bugs": {
+    "url": "https://github.com/yiang0011-eng/dsh-poteto-gate/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "poteto",
+    "verification",
+    "ai-agents"
+  ],
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"
+  }
+}

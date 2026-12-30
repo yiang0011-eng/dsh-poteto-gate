@@ -1,0 +1,61 @@
+# dsh-poteto-gate（土豆姐门禁）v0.5.1
+
+不发一条常驻的 system prompt。平时零 token，只在已经踩线的那一刻补一句短话；另外开头有一个「土豆姐提示词翻译器」：用户说一句 → 插件后台改写成 ≤240 字的任务契约，然后 agent 开干。
+
+## 从土豆姐（Lauren Tan / @poteto）到这条插件
+
+她的说法可以压成四句：
+
+1. **提示词太多，模型会变傻。** 能用代码、lint、类型、测试做的，就别写成文字规则。她在 2026-12-21 的《土豆金字塔 v2》里把杠杆从高到低排成：代码库 / lint / 类型 / 测试 → 运行时验证 → 文字规则 → 人工复核；并说「1000 个 Skill 描述每次开局注入都烧 Token」。
+2. **System prompt 和 Skill 都只是 bug fix（2026-12-04 Latent Space）。** 优先级：把环境搭对 → 模型自己会做；遇到它真做错的，先想「能不能变成确定性检查」，不能才写一句。
+3. **「in your own words」／把话说清。** 用户按需说一句，比如 `/sharpen`，而不是预先往 system prompt 里灌一大篇。
+4. **先质量、后吞吐。** 能自动检查的，交给门禁；剩下的才交给人（2026-12-21）。
+
+所以这个插件的机制只有一闸、一拦、一本账——全部在**踩线时**才行动，不常驻、不改 system prompt、不写新 session 事件。
+
+## 1. 证据收尾门（agent/turn-stopping）
+
+一轮要结束时，从 session 日志里找：最后一次成功的 write / edit / apply_patch 之后，有没有一条成功的验证命令（npm test、pytest、go test、node --test、tsc、eslint 等）。v0.4.0 起不再只看工具是否报错：命令输出里出现 `N failed`、`not ok`、`N errors`、`AssertionError`、`[exit code: N]`（N≠0）或 `FAIL` 也算失败；失败后没有成功验证跟上、最后一段 assistant 文字还说「已完成 / 已修复 / 测试通过 …」（且没明说「未验证」），就用 `agent.steer` 注入一句按日志对账的短话：引用失败那条的 seq、命令和失败摘录，要求改口或重跑。另外，即使本轮没有编辑，只要最后文字声称「测试/验证通过」而日志里没有任何成功验证，也会被打回。同一轮最多打回一次；之后有成功的验证会清掉先前的失败。
+
+不命中就不说话，成本是零的——没有靠加提示词让模型「更聪明」，只在它撒谎或偷懒时戳一下。
+
+## 2. 防绕过门（tools/pre-execute）
+
+新写入的代码里若出现绕开验证的写法：TypeScript 抑制注释、ESLint disable、Python 的 type: ignore/noqa、test.skip / describe.skip、--no-verify，就 `deny` 这次调用，并回一句「去掉绕过、去修根因」。只检查 write / edit / apply_patch 的新增文本；写文档等非代码文件不动。
+
+## 3. 开场翻译（agent/pre-step）
+
+每轮第 1 步、用户新消息进模型前，用一次很短的非 reasoning LLM 调用，把用户原话改写成一份 ≤240 字的「土豆姐式任务契约」：目标（结果导向，不写步骤）／完成判据（能检查的证据）／边界／先问（只有缺关键信息才写一句）。只改写 `source.kind === 'user'` 的消息；time-context 等系统消息不动。翻译失败就原样放行，不写 session 事件，也不给用户看（后台完成）。默认开启，`config.translator=false` 可关；`/poteto off` 同关。
+如果用户这句是在回答上一轮助手提问或选项（例如只回「对」「选 2」），翻译器会从 session 事件里带上【上一轮助手最后的话】和【上一轮用户消息】作为上下文，译文最前面多一行「已确认：…」，复述问题要点并写出用户选的选项编号+原话，不再把「对」孤零零翻成「目标：对」。
+
+## 4. 动态裁剪（v0.5.1，agent/inbox/inserted + agent/pre-step）
+
+用户新任务进入 inbox 后，先挂起该 turn（`agent.runMaintenance`），翻译任务原文，再用一次短 LLM 选择器（`maxTokens 500`，只按名字输出 `{"tools":[],"skills":[]}`）从当前可用工具与 Skill 中选出最小集合；随后在 `agent.ctx.tools.restrict({ deny })` 里把未选中的工具全部 deny，并在 `agent/pre-step` 的 step 1 把 skill catalog 裁到只留选中的 Skill（一个都没选就整条移除）。限制只作用于该 agent 作用域；任何一步失败、超时或选择结果为空都 fail-open，不限制、保持默认全量。只在会话的第一个任务（日志里还没有 turn/start 或 assistant/message）执行裁剪；后续用户消息沿用同一套工具与 Skill 限制，不重新选择——避免每轮改 tools 前缀打断 prompt cache，也避免长会话里工具突然消失。
+
+实测（只读任务「读 README 并回答验收标准」，子代理会话）：工具数 65 → 2，工具 schema 63,808 → 5,091 字节（-92%），skill catalog 8 条 → 移除，首步 inputTokens 19,560 → 11,998（-39%），答案正确。首次实测选择器对纯读任务多选了 `cua_run_code`，带入 18,300 字符的 CUA 说明；已在 SELECTOR_PROMPT 中补充「普通读写/测试任务优先只留核心工具、非桌面任务不选 cua_run_code / computer-use」规则。0.5.1 又加了一道确定性兜底：原文与译文都不含桌面关键词时，从选择结果里剔除 cua_run_code、computer-use 技能，剔完为空就保留原选择。
+
+**口径修正（2026-12-30，DSH 0.4.0-rc.2 实测）**：`cua_run_code` 是 DSH 的 `dsh-cua` 以 PTC 程序入口身份注册的**自有层**工具，不在 `tools.names(agent).restrictable` 里，`tools.restrict({ deny })` 拦不掉它。因此「65 → 2」里被裁掉的是其它可限制工具，剩下的两个是选择器选中的 `read` 加不可裁剪的 `cua_run_code`；非桌面任务的 CUA 硬过滤只能把 cua_run_code 从选择结果中去掉，在 PTC 预设下它仍会作为程序入口出现在最终工具列表，并带着约 18KB 的计算机操作说明。要彻底去掉它需改用非 PTC 预设或由 DSH 侧调整，这不是插件能解决的。
+
+## 5. 账本与开关
+
+- `/poteto`：看开启状态、本进程累计打回 / 拦截 / 翻译 / 裁剪次数（含失败数）、本会话最近一次检查的 seq。
+- `/poteto off` / `/poteto on`：开关；`/poteto reset`：清计数。
+- Composer 左区（`conversation.input.left`，`完全权限` 旁）也有一个「Potato」按钮（开=绿，关=黄），点一下即可；状态存本会话的 `potetoGate` session projection（按会话持久），由 `/poteto` 的 `command/run` 事件折出，不在挂载时读状态。
+- `cordis.patch.yml` 的 config 支持 `enabled`、`evidenceGate`、`bypassGate`、`translator`、`dynamic`（默认全 true）。
+- 不新增 tool。证据门不增加每轮输入；开场翻译每轮只在 step 1 遇到新用户消息时多一次短 LLM 调用（maxTokens 360，不带 reasoning）。检查状态在 turn-stopping 时从 session 事件现算；开关状态由 session projection 持久化，其余只留内存账本。
+
+## 边界（须知）
+
+- 这是启发式：只认 `pwsh` 里带验证关键词的命令、只认一组常见的绕过写法，不做语义判定。
+- 只有「上次成功编辑之后、本轮之内」的验证才作数。
+- 对没有改动、纯问答的轮次不会触发。
+- 翻译器是单次 LLM 改写，可能漏原话细节；失败会自动原样放行。它不改 system prompt。
+- 动态裁剪依赖选择器判断，可能多留或漏留一个工具；失败时自动放行，未选中但确实需要的工具会被隐藏，可 `/poteto off` 或 `dynamic=false` 关闭。
+- 发现误报就 `/poteto off`，或把 config 的 evidenceGate / bypassGate / translator / dynamic 设为 false。
+
+## 来源
+
+- poteto.fyi 文章与提示词：https://poteto.fyi
+- Latent Space 2026-12-04：https://www.youtube.com/watch?v=wyM8cSv85hk
+- 《土豆金字塔 v2》2026-12-21：https://hifox.com/blog/software-factory-myth-product-first/
+- All Code Is Slop 2026-11-14：https://www.youtube.com/watch?v=O_zcc6Xl12g

@@ -1,0 +1,5 @@
+# dsh-poteto-gate bundle patch
+- insert:
+    - id: dsh-poteto-gate
+      name: dsh-poteto-gate
+      config: {}

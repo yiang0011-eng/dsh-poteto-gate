@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Poteto gate",
+    "description": "A thin evidence gate: it nudges when a coding turn claims success without a fresh verification, blocks verification-bypass directives in new code, and trims tools/skills to the translated task at turn start.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}
