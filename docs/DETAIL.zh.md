@@ -1,4 +1,4 @@
-# dsh-poteto-gate（土豆姐门禁）v0.5.1
+# dsh-poteto-gate（土豆姐门禁）v0.5.2
 
 不发一条常驻的 system prompt。平时零 token，只在已经踩线的那一刻补一句短话；另外开头有一个「土豆姐提示词翻译器」：用户说一句 → 插件后台改写成 ≤240 字的任务契约，然后 agent 开干。
 
@@ -23,10 +23,11 @@
 
 新写入的代码里若出现绕开验证的写法：TypeScript 抑制注释、ESLint disable、Python 的 type: ignore/noqa、test.skip / describe.skip、--no-verify，就 `deny` 这次调用，并回一句「去掉绕过、去修根因」。只检查 write / edit / apply_patch 的新增文本；写文档等非代码文件不动。
 
-## 3. 开场翻译（agent/pre-step）
+## 3. 任务翻译：开场与轮内插话（agent/pre-step）
 
-每轮第 1 步、用户新消息进模型前，用一次很短的非 reasoning LLM 调用，把用户原话改写成一份 ≤240 字的「土豆姐式任务契约」：目标（结果导向，不写步骤）／完成判据（能检查的证据）／边界／先问（只有缺关键信息才写一句）。只改写 `source.kind === 'user'` 的消息；time-context 等系统消息不动。翻译失败就原样放行，不写 session 事件，也不给用户看（后台完成）。默认开启，`config.translator=false` 可关；`/poteto off` 同关。
+每当一条新的未翻译用户消息进模型前——无论是某轮第 1 步的开场消息，还是同一轮后续 step 插入的插话——用一次很短的非 reasoning LLM 调用，把用户原话改写成一份 ≤240 字的「土豆姐式任务契约」：目标（结果导向，不写步骤）／完成判据（能检查的证据）／边界／先问（只有缺关键信息才写一句）。只改写 `source.kind === 'user'` 的真实用户消息；time-context 等系统消息、插件自己注入的 `dsh-poteto-gate：…` 提示、已经带 `[土豆姐翻译]` 的消息都不动。翻译失败就原样放行，不写 session 事件，也不给用户看（后台完成）。默认开启，`config.translator=false` 可关；`/poteto off` 同关。
 如果用户这句是在回答上一轮助手提问或选项（例如只回「对」「选 2」），翻译器会从 session 事件里带上【上一轮助手最后的话】和【上一轮用户消息】作为上下文，译文最前面多一行「已确认：…」，复述问题要点并写出用户选的选项编号+原话，不再把「对」孤零零翻成「目标：对」。
+v0.5.2 修正了漏翻译：此前只处理 `step === 1`，同一轮被用户插话打断后进入 step 2+ 的消息会原样落盘；现在按「新进入模型的未翻译用户消息」判断，不再依赖步号。
 
 ## 4. 动态裁剪（v0.5.1，agent/inbox/inserted + agent/pre-step）
 
@@ -42,7 +43,7 @@
 - `/poteto off` / `/poteto on`：开关；`/poteto reset`：清计数。
 - Composer 左区（`conversation.input.left`，`完全权限` 旁）也有一个「Potato」按钮（开=绿，关=黄），点一下即可；状态存本会话的 `potetoGate` session projection（按会话持久），由 `/poteto` 的 `command/run` 事件折出，不在挂载时读状态。
 - `cordis.patch.yml` 的 config 支持 `enabled`、`evidenceGate`、`bypassGate`、`translator`、`dynamic`（默认全 true）。
-- 不新增 tool。证据门不增加每轮输入；开场翻译每轮只在 step 1 遇到新用户消息时多一次短 LLM 调用（maxTokens 360，不带 reasoning）。检查状态在 turn-stopping 时从 session 事件现算；开关状态由 session projection 持久化，其余只留内存账本。
+- 不新增 tool。证据门不增加每轮输入；翻译器对每条新的未翻译用户消息（开场或轮内插话）多一次短 LLM 调用（maxTokens 360，不带 reasoning），已翻译消息、系统消息和门禁提示不调用。检查状态在 turn-stopping 时从 session 事件现算；开关状态由 session projection 持久化，其余只留内存账本。
 
 ## 边界（须知）
 

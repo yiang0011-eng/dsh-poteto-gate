@@ -2,15 +2,15 @@
 
 **A thin Poteto-style evidence gate for DeepSeek Harness (DSH).**
 
-No wall of system prompt. The plugin stays quiet until a coding turn crosses a line, and uses one short LLM call at task start to turn the user's opening message into a task contract and pick the tools/skills it actually needs.
+No wall of system prompt. The plugin stays quiet until a coding turn crosses a line, and uses one short LLM call whenever a new user message enters (including a mid-turn interjection) to turn it into a task contract and pick the tools/skills the first task actually needs.
 
-**中文简介**：土豆姐式证据门禁 —— 不往 system prompt 里灌长提示词，只在踩线时开口：改完没验证却宣称「已完成」就轻推一句；新代码里写绕过验证的指令就拦下；开场把用户的话改写成任务契约，并按任务裁剪工具与 Skill。
+**中文简介**：土豆姐式证据门禁 —— 不往 system prompt 里灌长提示词，只在踩线时开口：改完没验证却宣称「已完成」就轻推一句；新代码里写绕过验证的指令就拦下；用户新消息（包括同一轮插话）进入模型前改写成任务契约，并按首个任务裁剪工具与 Skill。
 
 ## What it does
 
 - **Evidence gate** (`agent/turn-stopping`): after the last edit in a turn, if there is no successful verification (or the verification output contains failure signals) and the final text still claims done / fixed / tests passed, send one short `agent.steer` quoting the log (sequence, command, failing excerpt). At most one nudge per turn.
 - **Anti-bypass gate** (`tools/pre-execute`): deny new code that writes `@ts-ignore`, `eslint-disable`, `type: ignore`, `test.skip`, `--no-verify`, etc. instead of fixing the cause.
-- **Opening translator** (`agent/pre-step`): before step 1, rewrite a new user message into a ≤240-character `目标 / 完成判据 / 边界 / 先问` task contract. A short reply to a previous question keeps context and starts with `已确认：…`. Failures pass the original through untouched.
+- **Translator** (`agent/pre-step`): whenever a new untranslated user message enters the model — at step 1 or at a later step of the same turn — rewrite it into a ≤240-character `目标 / 完成判据 / 边界 / 先问` task contract. A short reply to a previous question keeps context and starts with `已确认：…`. System notices, the gate's own `dsh-poteto-gate：…` nudges and messages already carrying `[土豆姐翻译]` are left alone. Failures pass the original through untouched.
 - **Dynamic tool and skill trimming** (`agent/inbox/inserted` + `agent/pre-step`, v0.5.0+, experimental): on the first task of a new session, hold the turn and ask a small selector for the minimal tool/skill set, restrict the rest with `agent.ctx.tools.restrict({ deny })`, and trim the skill catalog at step 1. Fail-open; it runs once per session so the tool prefix and prompt cache stay stable.
 - **Switch and ledger**: `/poteto on|off|reset|状态` or the **Potato** button in the composer. Per-session state persists through the `potetoGate` projection.
 
@@ -18,7 +18,7 @@ No permanent system prompt is injected. Details: [中文详解](docs/DETAIL.zh.m
 
 ## Status
 
-- Plugin version: **0.5.1**
+- Plugin version: **0.5.2**
 - DeepSeek Harness: tested on **0.4.0-rc.2**; engine range `>=0.3.0-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`.
 - Not yet published to npm.
 
@@ -42,7 +42,7 @@ Install the bundle from the DeepSeek Harness plugin manager using this GitHub re
 | `enabled` | master switch |
 | `evidenceGate` | completion-claim verification gate |
 | `bypassGate` | pre-execute anti-bypass check |
-| `translator` | opening prompt-contract translator |
+| `translator` | prompt-contract translator (opening messages and mid-turn interjections) |
 | `dynamic` | first-task tool/skill trimming |
 
 ## Development

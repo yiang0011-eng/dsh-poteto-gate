@@ -18,9 +18,10 @@
 export const name = 'dsh-poteto-gate'
 export const inject = ['commands', 'sessionProjections', 'llm']
 
-const VERSION = '0.5.1'
+const VERSION = '0.5.2'
 
 const TRANSLATE_MARK = '[土豆姐翻译]'
+const GATE_NUDGE_PREFIX = 'dsh-poteto-gate：'
 const TRANSLATOR_PROMPT = [
   '你是「土豆姐（Poteto）提示词翻译器」。把用户的一句话改写成一份给 AI 工程师的最短任务契约。只输出契约正文，不要前言，不要重复这份说明。',
   '只许用下面几行（没有的内容就省略这一行；有【上一轮助手最后的话】且用户是在回答它时，额外在最前写一行「已确认：…」）：',
@@ -187,6 +188,13 @@ function isTaskMessage(message) {
   if (!source) return false
   if (source.kind === 'user') return true
   return source.kind === 'agent-message' && (source.form === 'relay' || source.form === undefined)
+}
+
+function isTranslatableUserMessage(message) {
+  if (message?.source?.kind !== 'user') return false
+  const text = messageText(message).trim()
+  if (!text || text.includes(TRANSLATE_MARK) || text.startsWith(GATE_NUDGE_PREFIX)) return false
+  return true
 }
 
 function sessionEventsOf(session) {
@@ -574,11 +582,11 @@ export async function apply(ctx, config = {}) {
     if (latestFailure) {
       const detail = latestFailure.excerpt ? '：' + latestFailure.excerpt : ''
       const passNote = analysis.lastVerifySeq >= 0 ? '最后成功的验证在 seq ' + analysis.lastVerifySeq : '这一轮没有成功的验证'
-      short = 'dsh-poteto-gate：seq ' + latestFailure.seq + ' 的验证命令 `' + latestFailure.command + '` 实际失败了' + detail + '。你的结论写的是已完成/通过，但日志对不上（' + passNote + '）。请按日志改口，修好后重跑并贴出结果；修不了就直说失败原因。'
+      short = GATE_NUDGE_PREFIX + 'seq ' + latestFailure.seq + ' 的验证命令 `' + latestFailure.command + '` 实际失败了' + detail + '。你的结论写的是已完成/通过，但日志对不上（' + passNote + '）。请按日志改口，修好后重跑并贴出结果；修不了就直说失败原因。'
     } else if (analysis.passClaim && analysis.lastVerifySeq < 0) {
-      short = 'dsh-poteto-gate：你说测试/验证通过，但这一轮日志里没有任何成功的验证命令。请立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
+      short = GATE_NUDGE_PREFIX + '你说测试/验证通过，但这一轮日志里没有任何成功的验证命令。请立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
     } else {
-      short = 'dsh-poteto-gate：这一轮最后一次成功改动（seq ' + analysis.lastEditSeq + '）之后，没有见到成功的验证命令。请不要把「已完成」当结论：立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
+      short = GATE_NUDGE_PREFIX + '这一轮最后一次成功改动（seq ' + analysis.lastEditSeq + '）之后，没有见到成功的验证命令。请不要把「已完成」当结论：立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
     }
     try {
       const message = await makeUserMessage(short)
@@ -803,9 +811,9 @@ export async function apply(ctx, config = {}) {
         if (messages !== decision.messages) out = { ...decision, messages }
       }
     }
-    if (!state.translator || payload?.step !== 1) return out
+    if (!state.translator) return out
     const claimed = Array.isArray(payload.messages) ? payload.messages : []
-    const candidates = claimed.filter(message => message && message.source && message.source.kind === 'user' && messageText(message).trim().length > 0 && !messageText(message).includes(TRANSLATE_MARK))
+    const candidates = claimed.filter(isTranslatableUserMessage)
     if (candidates.length === 0) return out
     const events = sessionEventsOf(payload.agent.session)
     const replacements = new Map()
@@ -813,12 +821,14 @@ export async function apply(ctx, config = {}) {
       const cached = message.id ? state.translated.get(message.id) : undefined
       let translated = ''
       if (cached) {
-        state.translated.delete(message.id)
         translated = cached
       } else {
         translated = await requestTranslation(payload?.modelSelection, messageText(message).trim(), previousContextOf(events, message), payload?.signal)
         if (!translated) { state.translationFailures++; continue }
         state.translations++
+        // Keep the translation keyed by message id so a retried or replayed
+        // step reuses it instead of calling the translator again.
+        if (message.id) state.translated.set(message.id, translated)
       }
       replacements.set(message, withTranslatedText(message, translated))
     }

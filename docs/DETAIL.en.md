@@ -1,4 +1,4 @@
-# dsh-poteto-gate v0.5.1
+# dsh-poteto-gate v0.5.2
 
 A thin Poteto-style evidence gate for DeepSeek Harness. No permanent system prompt and no fixed prompt injection; the gate only speaks when a line is crossed. At the start there is also a background "Poteto prompt translator": the user says one sentence, a short LLM call rewrites it into a <=240-character task contract, and the agent starts.
 
@@ -21,7 +21,8 @@ New text written by write/edit/apply_patch is scanned for verification-bypass di
 
 ## 3. Opening translator (agent/pre-step)
 
-Before step 1 of a turn, when a new user message enters the model, one short non-reasoning LLM call rewrites the user's words into a <=240-character Poteto-style task contract: goal (outcome, not steps) / verifiable acceptance / boundaries / one question only if critical info is missing. Only messages with `source.kind === 'user'` are rewritten; system messages such as time-context are untouched. On failure the original is let through. It writes no session events and shows no preview (it runs in the background). On by default; set `config.translator=false` to disable; `/poteto off` disables it too.
+Whenever a new untranslated user message enters the model — at step 1 of a turn or at a later step when the user interjects mid-turn — one short non-reasoning LLM call rewrites the user's words into a <=240-character Poteto-style task contract: goal (outcome, not steps) / verifiable acceptance / boundaries / one question only if critical info is missing. Only messages with `source.kind === 'user'` are rewritten; system messages such as time-context, the gate's own `dsh-poteto-gate：…` nudges, and messages already carrying `[土豆姐翻译]` are untouched. On failure the original is let through. It writes no session events and shows no preview (it runs in the background). On by default; set `config.translator=false` to disable; `/poteto off` disables it too.
+v0.5.2 fixes missed translations: previously only `step === 1` was handled, so a user message that interrupted the same turn and entered at step 2+ was committed raw; eligibility now follows "new untranslated user message entering the model" rather than the step number.
 When the user is answering the assistant's previous question or option (e.g. a bare "对" / "option 2"), the translator reads the last assistant text and the previous user message from session events as context, and prefixes the contract with an `已确认：…` line that restates the question and the chosen option (number + words) — instead of turning "对" into a context-free "goal: yes".
 
 ## 4. Dynamic trimming (v0.5.1, agent/inbox/inserted + agent/pre-step)
@@ -38,7 +39,7 @@ Measured (read-only task "read README and state acceptance criteria", subagent s
 - `/poteto off` / `on`, `/poteto reset`.
 - A "Potato" button (green when on, yellow when off) also sits in the composer's left area (`conversation.input.left`, beside the permission chip); its state lives in this session's `potetoGate` session projection (folded from `/poteto` `command/run` events, persisted per session; no status read on mount).
 - `cordis.patch.yml` config accepts `enabled`, `evidenceGate`, `bypassGate`, `translator`, `dynamic` (all default true).
-- No new tool. The evidence gate adds no per-turn input; the translator makes one short LLM call only at step 1 with a new user message (maxTokens 360, no reasoning). Check state is re-derived from session events when checked; the on/off state is persisted by the session projection, everything else is an in-memory ledger only.
+- No new tool. The evidence gate adds no per-turn input; the translator makes one short LLM call for each new untranslated user message (opening or mid-turn interjection) (maxTokens 360, no reasoning); already translated messages, system messages and gate nudges are not sent. Check state is re-derived from session events when checked; the on/off state is persisted by the session projection, everything else is an in-memory ledger only.
 
 ## Limits
 

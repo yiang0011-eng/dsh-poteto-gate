@@ -317,21 +317,60 @@ test('agent/pre-step includes the previous assistant question and options for a 
   assert.match(decision.messages[0].content[0].text, /已确认/)
 })
 
-test('agent/pre-step translators only step 1 user messages and can be disabled', async () => {
+test('agent/pre-step translates a mid-turn user interjection at a later step', async () => {
+  const requests = []
+  const h = await makeHarness({}, {
+    llmStream: (request) => (async function* () {
+      requests.push(request)
+      yield { type: 'text-delta', text: '目标：把 Magpie 插件更新纳入这条签到线路。\n完成判据：新机制说明已更新。' }
+    })(),
+  })
+  const session = {
+    id: 's1',
+    snapshotEvents: () => [
+      { seq: 1, type: 'user/message', data: { id: 'u0', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '[土豆姐翻译]\n目标：先跑全量签到。' }] } },
+      { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '现有全量签到脚本仍在，Magpie 已升到最新版。' }] } } },
+    ],
+  }
+  const interjection = userMessage('u1', '插件包括 Magpie 里的插件，以及 Magpie 最新版本的说明。')
+  const decision = await h.handler('agent/pre-step')(
+    { agent: { session }, messages: [interjection], turn: 1, step: 8, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } },
+    async () => ({ kind: 'enter', messages: [interjection] }),
+  )
+
+  assert.equal(requests.length, 1, 'the interjection must reach the translator even though step is not 1')
+  assert.match(requests[0].messages[0].content[0].text, /插件包括 Magpie 里的插件/)
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：把 Magpie 插件更新纳入这条签到线路。\n完成判据：新机制说明已更新。')
+  assert.equal(interjection.content[0].text, '插件包括 Magpie 里的插件，以及 Magpie 最新版本的说明。', 'the original message object must not be mutated')
+
+  const replay = await h.handler('agent/pre-step')(
+    { agent: { session }, messages: [interjection], turn: 1, step: 9, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } },
+    async () => ({ kind: 'enter', messages: [interjection] }),
+  )
+  assert.equal(requests.length, 1, 'the same message id must reuse its cached translation on a later step')
+  assert.equal(replay.messages[0].content[0].text, decision.messages[0].content[0].text)
+})
+
+test('agent/pre-step skips non-user, gate nudge and already translated messages and can be disabled', async () => {
   let calls = 0
   const h = await makeHarness({}, {
     llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: '目标：x' } })(),
   })
   const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话' }] }
   const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
-  await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  const translated = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  assert.equal(calls, 1)
+  assert.equal(translated.messages[0].content[0].text, '[土豆姐翻译]\n目标：x')
+
+  const already = { ...user, id: 'done', content: [{ type: 'text', text: '[土豆姐翻译]\n目标：旧任务。' }] }
   const other = { ...user, source: { kind: 'time-context' } }
-  await h.handler('agent/pre-step')({ ...payload, step: 1, messages: [other] }, async () => ({ kind: 'enter', messages: [other] }))
-  assert.equal(calls, 0)
+  const gateNudge = { ...user, id: 'gate', content: [{ type: 'text', text: 'dsh-poteto-gate：你还没有贴出验证结果。' }] }
+  await h.handler('agent/pre-step')({ ...payload, messages: [other, gateNudge, already] }, async () => ({ kind: 'enter', messages: [other, gateNudge, already] }))
+  assert.equal(calls, 1, 'system notices, gate nudges and translated messages must not invoke the translator')
 
   const h2 = await makeHarness({ translator: false }, { llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: 'x' } })() })
-  await h2.handler('agent/pre-step')({ ...payload, step: 1 }, async () => ({ kind: 'enter', messages: [user] }))
-  assert.equal(calls, 0)
+  await h2.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+  assert.equal(calls, 1)
 })
 
 test('agent/pre-step falls back to the original message when the translation call fails', async () => {
@@ -339,7 +378,7 @@ test('agent/pre-step falls back to the original message when the translation cal
     llmStream: () => (async function* () { throw new Error('no llm') })(),
   })
   const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话' }] }
-  const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
+  const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 8, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
   const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
   assert.equal(decision.messages[0], user)
 })
