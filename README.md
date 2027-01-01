@@ -1,10 +1,12 @@
 # dsh-poteto-gate
 
-**A thin Poteto-style evidence gate for DeepSeek Harness (DSH).**
+## 中文版简介
 
-No wall of system prompt. The plugin stays quiet until a coding turn crosses a line, and uses one short LLM call whenever a new user message enters (including a mid-turn interjection) to turn it into a task contract and pick the tools/skills the first task actually needs.
+**dsh-poteto-gate** 是面向 DeepSeek Harness（DSH）的土豆姐式轻薄证据门禁插件：不注入常驻 system prompt，只在越线时发声——改完没做新验证却宣称「已完成」时轻推一句，并拦下新代码中的验证绕过指令；每条新的用户消息（包括同一轮插话）进入模型前，用一次短 LLM 调用改写成不超过 240 字的任务契约，同时按首个任务裁剪本次实际需要的工具与 Skill。
 
-**中文简介**：土豆姐式证据门禁 —— 不往 system prompt 里灌长提示词，只在踩线时开口：改完没验证却宣称「已完成」就轻推一句；新代码里写绕过验证的指令就拦下；用户新消息（包括同一轮插话）进入模型前改写成任务契约，并按首个任务裁剪工具与 Skill。
+## English Introduction
+
+**dsh-poteto-gate** is a thin Poteto-style evidence gate for DeepSeek Harness (DSH). It injects no permanent system prompt and stays quiet until a line is crossed: it nudges a turn that claims "done" without fresh verification, blocks new code that bypasses verification, and uses one short LLM call whenever a new user message enters — including a mid-turn interjection — to rewrite it into a task contract of at most 240 characters, while trimming the tools and skills the first task actually needs.
 
 ## What it does
 
