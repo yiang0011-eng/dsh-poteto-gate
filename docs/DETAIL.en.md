@@ -1,4 +1,4 @@
-# dsh-poteto-gate v0.5.2
+# dsh-poteto-gate v0.6.0
 
 A thin Poteto-style evidence gate for DeepSeek Harness. No permanent system prompt and no fixed prompt injection; the gate only speaks when a line is crossed. At the start there is also a background "Poteto prompt translator": the user says one sentence, a short LLM call rewrites it into a <=240-character task contract, and the agent starts.
 
@@ -15,6 +15,17 @@ Accordingly this plugin has one gate, one block, one ledger — always at the mo
 
 At a turn-stopping boundary the gate reads the session log: after the last successful write / edit / apply_patch, is there a successful verification command (npm/pnpm test or build, pytest, go test, node --test, tsc, eslint ...)? Since v0.4.0 the gate also inspects the output itself: `N failed`, `not ok`, `N errors`, `AssertionError`, a non-zero `[exit code: N]`, or `FAIL` marks the run as failed even when the tool did not flag an error. If a failed run stands without a later success, or an edit has no verification, and the last assistant text still claims "done / fixed / tests passed" (and does not admit it is unverified), the gate sends one short `agent.steer` message that quotes the failing seq, command and excerpt from the log and asks the model to correct itself or re-run. A turn with no edit is also nudged when it claims verification passed while no successful verification exists in the log. At most one nudge per turn; a later successful verification clears an earlier failure. Silence otherwise — the cost is zero.
 
+v0.6.0 grades the evidence so one kind of check cannot impersonate another:
+
+- **Evidence classes**: an edit needs a fresh successful matching check; "tests passed" needs a test run that actually succeeded. A bare "done" with only prose is nudged.
+- **Tests written ≠ tests run**: creating or editing a test file, or only writing a verification plan, is not a run; the model is asked to execute it.
+- **Performance claims**: words such as faster / 60fps / zero dependency / throughput / latency / memory require a successful benchmark, trace, baseline or before-after comparison after the last edit. A green unit test does not count.
+- **Visual / real-app claims**: UI, screenshot, recording or "works in the real app" claims require real-app evidence after the last edit (a successful cua_run_code result, Playwright, screenshot, recording, ...). Ordinary tests do not count.
+- **Reproduction first**: a fix claim gets a reminder to include reproduction steps or a before/after comparison; a post-edit successful test is accepted, and a pre-edit reproduction is not hard-required.
+- **Long-task delivery summary**: a turn with 8+ tool calls that passes verification must end with a 4-line delivery summary (what changed; command run and result; artifact/path; what remains unverified). A bare "done" is nudged once.
+- **Legitimate stop-line**: explicitly saying "unverified", "cannot reproduce", "not a bug" or "too risky" is accepted as a stop-line conclusion and is not nudged into a fake completion.
+- **Independent review hint**: high-risk changes (login, permissions, payment, sync, delete, migration, release, deployment, security, auth, database, ...) get a suggestion to have another model or an agent that did not implement the change review it; this is a hint only and **never spawns an agent automatically**.
+
 ## 2. Anti-bypass gate (tools/pre-execute)
 
 New text written by write/edit/apply_patch is scanned for verification-bypass directives: TypeScript ignore comments, ESLint disable, Python type: ignore/noqa, test.skip / describe.skip, --no-verify. Such a call is denied with a short reason: remove the bypass and fix the root cause. Only new text in code files is checked.
@@ -24,6 +35,7 @@ New text written by write/edit/apply_patch is scanned for verification-bypass di
 Whenever a new untranslated user message enters the model — at step 1 of a turn or at a later step when the user interjects mid-turn — one short non-reasoning LLM call rewrites the user's words into a <=240-character Poteto-style task contract: goal (outcome, not steps) / verifiable acceptance / boundaries / one question only if critical info is missing. Only messages with `source.kind === 'user'` are rewritten; system messages such as time-context, the gate's own `dsh-poteto-gate：…` nudges, and messages already carrying `[土豆姐翻译]` are untouched. On failure the original is let through. It writes no session events and shows no preview (it runs in the background). On by default; set `config.translator=false` to disable; `/poteto off` disables it too.
 v0.5.2 fixes missed translations: previously only `step === 1` was handled, so a user message that interrupted the same turn and entered at step 2+ was committed raw; eligibility now follows "new untranslated user message entering the model" rather than the step number.
 When the user is answering the assistant's previous question or option (e.g. a bare "对" / "option 2"), the translator reads the last assistant text and the previous user message from session events as context, and prefixes the contract with an `已确认：…` line that restates the question and the chosen option (number + words) — instead of turning "对" into a context-free "goal: yes".
+v0.6.0 adds a "restate first" line to the contract: only for an ambiguous task, one spanning multiple steps, or one that changes multiple files — `先复述：动手前用一句话复述目标、流程和完成判据，等用户确认再执行。` Plain short tasks do not get it. It is an instruction to the agent, not a hard lock.
 
 ## 4. Dynamic trimming (v0.5.1, agent/inbox/inserted + agent/pre-step)
 
@@ -41,10 +53,15 @@ Measured (read-only task "read README and state acceptance criteria", subagent s
 - `cordis.patch.yml` config accepts `enabled`, `evidenceGate`, `bypassGate`, `translator`, `dynamic` (all default true).
 - No new tool. The evidence gate adds no per-turn input; the translator makes one short LLM call for each new untranslated user message (opening or mid-turn interjection) (maxTokens 360, no reasoning); already translated messages, system messages and gate nudges are not sent. Check state is re-derived from session events when checked; the on/off state is persisted by the session projection, everything else is an in-memory ledger only.
 
+## 6. Repeated corrections become rules (convention, not a gate)
+
+If the same mistake is corrected twice, move it down to a harder layer: a lint/type rule, a regression test, or a project-level rule — rather than piling on more reminders. The plugin does not accumulate prompt rules automatically, to avoid prompt bloat; this is a working convention, not a code gate.
+
 ## Limits
 
 - Heuristic only: known shell keywords and a short list of bypass spellings; no semantic judgement.
 - Only a verification inside this turn after the last edit counts.
+- The evidence gate is heuristic: command keywords, failure signals and claim wording can miss unusual phrasing or over-flag a broad claim. It is a nudge, not a sandbox.
 - Never fires for a pure question turn with no edit.
 - The translator is a single LLM rewrite and can drop details; on failure the original text is passed through. It never touches the system prompt.
 - Dynamic trimming relies on the selector and can keep or drop one tool by mistake; on failure it fails open, and a required tool that is not selected stays hidden, so use `/poteto off` or `dynamic=false` to turn it off.

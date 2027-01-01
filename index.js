@@ -18,7 +18,7 @@
 export const name = 'dsh-poteto-gate'
 export const inject = ['commands', 'sessionProjections', 'llm']
 
-const VERSION = '0.5.2'
+const VERSION = '0.6.0'
 
 const TRANSLATE_MARK = '[土豆姐翻译]'
 const GATE_NUDGE_PREFIX = 'dsh-poteto-gate：'
@@ -29,6 +29,7 @@ const TRANSLATOR_PROMPT = [
   '完成判据：能用命令、输出或对比检查的证据。',
   '边界：不能改、不能删的东西。',
   '先问：任务必须知道却缺失的一个最关键问题。',
+  '先复述：只有任务模糊、跨多个步骤或会改动多个文件时，才加这一行：「先复述：动手前用一句话复述目标、流程和完成判据，等用户确认再执行。」简单任务不要加。',
   '上下文对答：输入里若附了【上一轮助手最后的话】，用户这句可能是在回答它的问题或选项。必须接着上文理解，不能只按字面翻。要在最前面加一行「已确认：<复述上一轮的问题要点，并写出用户选了哪个选项：选项编号 + 原话>」。没有上下文时不要加这一行。',
   '硬规矩：只用用户原话里的事实，不得编造路径、数字或需求；保留所有专名、路径、数字；原话已清楚就几乎不改写。全篇不超过 240 个汉字。',
 ].join('\n')
@@ -85,7 +86,10 @@ const NEGATION_RE = new RegExp(
     '未验证', '没有验证', '没验证', '未测试', '没有测试', '没测试', '未运行', '没有运行', '没运行',
     '没跑', '未执行', '没有执行', '没法验证', '无法验证', '未能验证', '尚未验证', '未通过',
     '没有通过', '没通过', '测试失败', '报错', '出错',
+    '未复现', '无法复现', '未能复现', '不能复现', '没复现', '不是\\s*bug', '不是问题',
+    '风险太大', '风险过高', '不建议继续', '不适合继续',
     'not verified', 'not tested', 'didn\\\'t (?:run|test|verify)', 'have not (?:run|tested|verified)',
+    'not reproducible', 'cannot reproduce', 'couldn\\\'t reproduce', 'not a bug', 'too risky',
     'no tests?', '\\bfailed\\b', '\\bfailure\\b',
   ].join('|'),
   'i',
@@ -100,6 +104,27 @@ const PASS_CLAIM_RE = new RegExp(
   ].join('|'),
   'i',
 )
+
+// A test can exist without ever having run. This claim must not satisfy the gate.
+const TEST_ARTIFACT_CLAIM_RE = /(?:测试|测试用例|单测|用例|test[s]?)\s*(?:已|已经)?\s*(?:写好了?|写完|写好|添加|补充|增加|覆盖|准备好|完成)|(?:已|已经)?\s*(?:添加|补充|增加|写好|写完|写好了?)\s*(?:测试|测试用例|单测|用例)|(?:added|wrote|created|updated|included)\s+(?:unit\s+)?tests?|tests?\s+(?:added|written|created)/i
+
+// Performance / visual conclusions need their own evidence, not just a green test run.
+const PERF_CLAIM_RE = /(?:(?:快|性能|速度|提速|加速|提升|降低|减少|耗时|延迟|内存|吞吐|token)[^。\n]{0,12}\d+(?:\.\d+)?\s*(?:倍|%|x\b|毫秒|秒|fps)?)|(?:\d+(?:\.\d+)?\s*(?:倍|%|x\b|毫秒|秒|fps)\s*(?:更快|提升|加速|降低|减少|优化))|(?:\d+(?:\.\d+)?\s*fps\b)|(?:帧率|零依赖|zero[- ]dependenc(?:y|ies)|faster|speedup|latency|throughput)/i
+const VISUAL_CLAIM_RE = /(?:截图|录屏|画面|视觉(?:上)?|真实应用|真实运行|界面(?:已|已经)?(?:改好|完成|正常)|60\s*fps\b|screenshot|screencast|screen capture|recorded video|rendered|3d\s+scene|visual)/i
+const FIX_CLAIM_RE = /(?:已修好|修好了|已修复|修复完成|修复了|已解决|解决了|修复成功|\bfixed\b|\bresolved\b|\bbug\s*fix\b)/i
+const HIGH_RISK_RE = /(?:权限|支付|结算|同步|删除|迁移|发布|部署|安全|认证|登录|数据库|\bpayment\b|\bauth\b|\bsecurity\b|\bdeploy\b|\bmigration\b|\bdelete\b)/i
+
+const PERF_EVIDENCE_RE = /(?:benchmark|\bbench\b|perf\b|performance|profil(?:e|ing)|flamegraph|hyperfine|\bwrk\b|lighthouse|\bfps\b|帧率|trace(?:\.json)?\b|前后对比|baseline)/i
+const VISUAL_EVIDENCE_RE = /(?:playwright|screenshot|screencast|screen\s*capture|record(?:ing)?\b|video\b|ffmpeg|\bobs\b|真实应用|截图|录屏|视觉)/i
+const REAL_APP_TOOL_RE = /(?:cua_run_code|playwright|browser|screenshot|screen|video|browser_use|computer|desktop)/i
+const REPRO_EVIDENCE_RE = /(?:repro|reproduce|复现|--grep|test\s+-k|pytest[^\n]*-k)/i
+const LONG_TASK_TOOLS = 8
+const SUMMARY_CHANGE_RE = /(?:改|修改|变更|新增|删除|重构|修复|实现|\bupdated\b|\bchanged\b|\badded\b|\bremoved\b|\brefactor(?:ed)?\b|\bfixed\b)/i
+const SUMMARY_FACT_RE = /(?:[\\/][\w.-]+|[\w.-]+\.(?:[cm]?[jt]sx?|json|md|py|ps1|html|css|ya?ml)\b|\b(?:npm|pnpm|node|pytest|git|pwsh|bash)\b|测试|命令|结果|产物|路径|未验证|\bcommand\b|\bartifact\b|\btests?\s+\d+)/i
+
+function hasDeliverySummary(text) {
+  return SUMMARY_CHANGE_RE.test(text) && SUMMARY_FACT_RE.test(text)
+}
 
 // Output of a verification command that actually failed, even when the tool
 // did not flag the result as an error.
@@ -260,8 +285,14 @@ function analyzeTurn(events, turn) {
   }
 
   let lastEditSeq = -1
+  let firstEditSeq = -1
   let lastVerifySeq = -1
+  let lastEvidenceSeq = -1
+  let lastPerfSeq = -1
+  let lastVisualSeq = -1
   let failedVerify = null
+  let reproBeforeEdit = false
+  let toolCount = 0
   let latestText = ''
   const calls = new Map()
 
@@ -276,24 +307,51 @@ function analyzeTurn(events, turn) {
       const callId = msg.toolCallId ?? ev.data?.callId
       const call = calls.get(callId)
       if (!call) continue
+      toolCount++
       if (EDIT_TOOLS.has(call.name)) {
-        if (!flagged) lastEditSeq = Number(ev.seq)
+        if (!flagged) {
+          const seq = Number(ev.seq)
+          if (firstEditSeq < 0) firstEditSeq = seq
+          lastEditSeq = seq
+        }
         continue
       }
-      if (SHELL_TOOLS.has(call.name) && VERIFY_RE.test(commandOf(call.args))) {
+      if (SHELL_TOOLS.has(call.name)) {
+        const command = commandOf(call.args)
+        const isVerify = VERIFY_RE.test(command)
+        const isPerf = PERF_EVIDENCE_RE.test(command)
+        const isVisual = VISUAL_EVIDENCE_RE.test(command)
+        if (!isVerify && !isPerf && !isVisual) continue
         const seq = Number(ev.seq)
         const output = messageText(msg)
         const ok = !flagged && !FAIL_OUTPUT_RE.test(output) && !FAIL_TOKEN_RE.test(output)
         if (ok) {
-          lastVerifySeq = seq
-          failedVerify = null
+          if (isVerify) lastVerifySeq = seq
+          if (isPerf) lastPerfSeq = seq
+          if (isVisual) lastVisualSeq = seq
+          if (seq > lastEvidenceSeq) lastEvidenceSeq = seq
+          if (failedVerify) {
+            const cleared =
+              (failedVerify.kind === 'code' && isVerify) ||
+              (failedVerify.kind === 'performance' && isPerf) ||
+              (failedVerify.kind === 'visual' && isVisual)
+            if (cleared) failedVerify = null
+          }
         } else {
+          if (firstEditSeq < 0 && (isVerify || REPRO_EVIDENCE_RE.test(command))) reproBeforeEdit = true
           failedVerify = {
             seq,
-            command: commandOf(call.args).slice(0, 160),
+            command: command.slice(0, 160),
+            kind: isPerf && !isVerify ? 'performance' : (isVisual && !isVerify ? 'visual' : 'code'),
             excerpt: failExcerpt(output) || (flagged ? '工具报告失败' : '输出里有失败信号'),
           }
         }
+        continue
+      }
+      if (REAL_APP_TOOL_RE.test(call.name) && !flagged) {
+        const seq = Number(ev.seq)
+        lastVisualSeq = seq
+        if (seq > lastEvidenceSeq) lastEvidenceSeq = seq
       }
     } else if (ev.type === 'assistant/message') {
       const text = messageText(ev.data?.message)
@@ -301,10 +359,38 @@ function analyzeTurn(events, turn) {
     }
   }
 
-  const unverified = latestText.length > 0 && !NEGATION_RE.test(latestText)
-  const claim = unverified && CLAIM_RE.test(latestText)
-  const passClaim = unverified && PASS_CLAIM_RE.test(latestText)
-  return { lastEditSeq, lastVerifySeq, failedVerify, claim, passClaim, textTail: latestText.slice(-160) }
+  const admitted = NEGATION_RE.test(latestText)
+  const claimable = latestText.length > 0 && !admitted
+  const passClaim = claimable && PASS_CLAIM_RE.test(latestText)
+  const perfClaim = claimable && PERF_CLAIM_RE.test(latestText)
+  const visualClaim = claimable && VISUAL_CLAIM_RE.test(latestText)
+  const testArtifactClaim = claimable && TEST_ARTIFACT_CLAIM_RE.test(latestText)
+  const fixClaim = claimable && FIX_CLAIM_RE.test(latestText)
+  const highRisk = claimable && HIGH_RISK_RE.test(latestText)
+  const claim = claimable && (CLAIM_RE.test(latestText) || perfClaim || visualClaim || testArtifactClaim)
+  const longTask = toolCount >= LONG_TASK_TOOLS
+  const deliverySummaryPresent = hasDeliverySummary(latestText)
+  return {
+    lastEditSeq,
+    firstEditSeq,
+    lastVerifySeq,
+    lastEvidenceSeq,
+    lastPerfSeq,
+    lastVisualSeq,
+    failedVerify,
+    claim,
+    passClaim,
+    perfClaim,
+    visualClaim,
+    testArtifactClaim,
+    fixClaim,
+    highRisk,
+    reproBeforeEdit,
+    toolCount,
+    longTask,
+    deliverySummaryPresent,
+    textTail: latestText.slice(-160),
+  }
 }
 
 let llmModulePromise = null
@@ -567,27 +653,47 @@ export async function apply(ctx, config = {}) {
     state.reports.set(sessionKey, { turn: payload.turn, ...analysis })
 
     const hasEdit = analysis.lastEditSeq >= 0
-    if (!hasEdit && !analysis.passClaim) return
+    const needsEvidence = analysis.passClaim || analysis.perfClaim || analysis.visualClaim || analysis.testArtifactClaim
+    if (!hasEdit && !needsEvidence) return
     if (!analysis.claim) return
-    const latestFailure = analysis.failedVerify && analysis.failedVerify.seq > analysis.lastVerifySeq ? analysis.failedVerify : null
-    const missingEvidence = analysis.lastVerifySeq <= analysis.lastEditSeq
-    if (!latestFailure && !missingEvidence) return
+    const clearedAt = (kind) => {
+      if (kind === 'performance') return analysis.lastPerfSeq
+      if (kind === 'visual') return analysis.lastVisualSeq
+      return analysis.lastVerifySeq
+    }
+    const latestFailure = analysis.failedVerify && analysis.failedVerify.seq > clearedAt(analysis.failedVerify.kind) ? analysis.failedVerify : null
+    const missingEvidence = analysis.lastEvidenceSeq <= analysis.lastEditSeq
+    const needsPerf = analysis.perfClaim && analysis.lastPerfSeq <= analysis.lastEditSeq
+    const needsVisual = analysis.visualClaim && analysis.lastVisualSeq <= analysis.lastEditSeq
+    const needsSummary = analysis.longTask && analysis.claim && !analysis.deliverySummaryPresent
+    if (!latestFailure && !missingEvidence && !needsPerf && !needsVisual && !needsSummary) return
 
     const key = sessionKey + ':' + payload.turn
     if (state.nudged.has(key)) return
     state.nudged.add(key)
     state.nudges++
 
+    const stopNote = '无法验证或复现就直说「未验证」「未复现」；风险太大也可以停线并说明原因。'
     let short
     if (latestFailure) {
       const detail = latestFailure.excerpt ? '：' + latestFailure.excerpt : ''
-      const passNote = analysis.lastVerifySeq >= 0 ? '最后成功的验证在 seq ' + analysis.lastVerifySeq : '这一轮没有成功的验证'
-      short = GATE_NUDGE_PREFIX + 'seq ' + latestFailure.seq + ' 的验证命令 `' + latestFailure.command + '` 实际失败了' + detail + '。你的结论写的是已完成/通过，但日志对不上（' + passNote + '）。请按日志改口，修好后重跑并贴出结果；修不了就直说失败原因。'
+      const passNote = analysis.lastEvidenceSeq >= 0 ? '最后成功的证据在 seq ' + analysis.lastEvidenceSeq : '这一轮没有成功的证据'
+      short = GATE_NUDGE_PREFIX + 'seq ' + latestFailure.seq + ' 的验证命令 `' + latestFailure.command + '` 实际失败了' + detail + '。你的结论写的是已完成/通过，但日志对不上（' + passNote + '）。请按日志改口，修好后重跑并贴出结果；' + stopNote
+    } else if (needsPerf) {
+      short = GATE_NUDGE_PREFIX + '你提到性能/速度/帧率/零依赖等结论，但这一轮最后一次改动（seq ' + analysis.lastEditSeq + '）之后没有看到对应的性能证据。测试通过不等于性能达标：请补基线、benchmark/trace 或前后对比（命令+结果），或真实运行截图/录屏；拿不出来就改口。' + stopNote
+    } else if (needsVisual) {
+      short = GATE_NUDGE_PREFIX + '你提到界面/画面/视觉/真实运行等结论，但这一轮最后一次改动（seq ' + analysis.lastEditSeq + '）之后没有看到真实应用证据。请补真实运行截图、录屏或 Playwright 等结果；拿不出来就改口。' + stopNote
+    } else if (analysis.testArtifactClaim) {
+      short = GATE_NUDGE_PREFIX + '你只写了测试或说测试已写好，但写测试不等于跑过。请实际运行能证明它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。' + stopNote
     } else if (analysis.passClaim && analysis.lastVerifySeq < 0) {
-      short = GATE_NUDGE_PREFIX + '你说测试/验证通过，但这一轮日志里没有任何成功的验证命令。请立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
-    } else {
-      short = GATE_NUDGE_PREFIX + '这一轮最后一次成功改动（seq ' + analysis.lastEditSeq + '）之后，没有见到成功的验证命令。请不要把「已完成」当结论：立刻运行能验证它的命令（测试/构建/lint）并贴出结果；如果确实无法验证，请直说「未验证」并说明原因。'
+      short = GATE_NUDGE_PREFIX + '你说测试/验证通过，但这一轮日志里没有任何成功的验证命令。文字不是证据；请立刻运行能验证它的命令（测试/构建/lint）并贴出结果。' + stopNote
+    } else if (missingEvidence) {
+      short = GATE_NUDGE_PREFIX + '这一轮最后一次成功改动（seq ' + analysis.lastEditSeq + '）之后，没有见到成功的验证证据。文字不是证据；请立刻运行能验证它的命令（测试/构建/lint，或真实运行）并贴出结果。' + stopNote
+    } else if (needsSummary) {
+      short = GATE_NUDGE_PREFIX + '这轮工具调用较多，别只写「已完成」。结束前给 4 行交付摘要：改了什么；运行了什么命令及结果；产物/路径；还有哪些未验证。' + stopNote
     }
+    if (analysis.fixClaim) short += ' 修复类结论请附上复现步骤或修复前后对比。'
+    if (analysis.highRisk) short += ' 高风险改动建议另开独立复核（另一模型或未参与实现的 agent），不要自动多开。'
     try {
       const message = await makeUserMessage(short)
       await agent.steer(message)

@@ -126,6 +126,27 @@ test('a failed verification command does not count', async () => {
   assert.equal(steered.length, 1)
 })
 
+test('a later real-app success does not erase an earlier failed verification', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'pre-test', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'pre-test', content: [{ type: 'text', text: 'tests 10\nfail 0' }] } }),
+    ev(4, 'tool/call', { callId: 'edit', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'edit', content: [] } }),
+    ev(6, 'tool/call', { callId: 'bad-test', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(7, 'tool/result', { message: { isError: false, toolCallId: 'bad-test', content: [{ type: 'text', text: 'not ok 1 - slugify\n1 failed' }] } }),
+    ev(8, 'tool/call', { callId: 'app', name: 'cua_run_code', arguments: { code: 'screenshot()' } }),
+    ev(9, 'tool/result', { message: { isError: false, toolCallId: 'app', content: [{ type: 'text', text: 'screenshot saved' }] } }),
+    ev(10, 'assistant/message', { message: { content: [{ type: 'text', text: '测试通过，已完成。' }] } }),
+  ]
+  const agent = { session: { id: 's-cross-kind', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /实际失败/)
+})
+
 test('verification output that reports failures overrides a pass claim and quotes the log', async () => {
   const h = await makeHarness()
   const steered = []
@@ -183,6 +204,156 @@ test('a bare done claim with no edit is not nudged', async () => {
     ev(2, 'assistant/message', { message: { content: [{ type: 'text', text: '已完成，修好了。' }] } }),
   ]
   const agent = { session: { id: 's-question', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('performance claim needs performance evidence, not only a green test run', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'c1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'c1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'c2', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'c2', content: [{ type: 'text', text: 'tests 15\nfail 0' }] } }),
+    ev(6, 'assistant/message', { message: { content: [{ type: 'text', text: '性能提升 2 倍，已完成。' }] } }),
+  ]
+  const agent = { session: { id: 's-perf-missing', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /性能证据/)
+  assert.match(steered[0].content[0].text, /测试通过不等于性能达标/)
+})
+
+test('performance claim passes when a benchmark follows the last edit', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'c1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'c1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'c2', name: 'pwsh', arguments: { command: 'node bench.js' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'c2', content: [{ type: 'text', text: 'before 120ms\nafter 40ms' }] } }),
+    ev(6, 'assistant/message', { message: { content: [{ type: 'text', text: '性能提升 2 倍，已完成。' }] } }),
+  ]
+  const agent = { session: { id: 's-perf-ok', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('visual claim needs a real-app artifact, not only a green test run', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'c1', name: 'write', arguments: { file_path: 'src/ui.js', content: 'export const ui = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'c1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'c2', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'c2', content: [{ type: 'text', text: 'tests 15\nfail 0' }] } }),
+    ev(6, 'assistant/message', { message: { content: [{ type: 'text', text: '界面已改好，真实运行截图已确认，完成了。' }] } }),
+  ]
+  const agent = { session: { id: 's-visual-missing', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /真实应用证据/)
+})
+
+test('visual claim passes when a real-app tool result follows the last edit', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'c1', name: 'write', arguments: { file_path: 'src/ui.js', content: 'export const ui = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'c1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'c2', name: 'cua_run_code', arguments: {} }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'c2', content: [{ type: 'text', text: 'screenshot saved: after.png' }] } }),
+    ev(6, 'assistant/message', { message: { content: [{ type: 'text', text: '界面已改好，真实运行截图已确认，完成了。' }] } }),
+  ]
+  const agent = { session: { id: 's-visual-ok', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('writing tests is not the same as running them', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = editThenClaim(1)
+  events[3] = ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '测试已写好，完成了。' }] } })
+  const agent = { session: { id: 's-test-written', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /写测试不等于跑过/)
+})
+
+test('a stop-line admission such as cannot reproduce suppresses the gate', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = editThenClaim(1)
+  events[3] = ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '已修复，但无法复现。' }] } })
+  const agent = { session: { id: 's-stopline', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('a fix claim with a green test run is accepted without a pre-edit reproduction', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = [
+    ev(1, 'turn/start', { turn: 1 }),
+    ev(2, 'tool/call', { callId: 'c1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }),
+    ev(3, 'tool/result', { message: { isError: false, toolCallId: 'c1', content: [] } }),
+    ev(4, 'tool/call', { callId: 'c2', name: 'pwsh', arguments: { command: 'npm test' } }),
+    ev(5, 'tool/result', { message: { isError: false, toolCallId: 'c2', content: [{ type: 'text', text: 'tests 15\nfail 0' }] } }),
+    ev(6, 'assistant/message', { message: { content: [{ type: 'text', text: '已修复，测试通过。' }] } }),
+  ]
+  const agent = { session: { id: 's-fix-ok', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 0)
+})
+
+test('high-risk changes get an independent-review hint without spawning an agent', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const events = editThenClaim(1)
+  events[3] = ev(4, 'assistant/message', { message: { content: [{ type: 'text', text: '已完成登录权限改动。' }] } })
+  const agent = { session: { id: 's-high-risk', snapshotEvents: () => events }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /独立复核/)
+  assert.match(steered[0].content[0].text, /不要自动多开/)
+})
+
+function longVerifiedTurn(finalText) {
+  const events = [ev(1, 'turn/start', { turn: 1 })]
+  let seq = 2
+  for (let i = 0; i < 7; i++) {
+    events.push(ev(seq++, 'tool/call', { callId: 'read-' + i, name: 'read', arguments: { file_path: 'src/a.js' } }))
+    events.push(ev(seq++, 'tool/result', { message: { isError: false, toolCallId: 'read-' + i, content: [{ type: 'text', text: 'file' }] } }))
+  }
+  events.push(ev(seq++, 'tool/call', { callId: 'edit-1', name: 'write', arguments: { file_path: 'src/a.js', content: 'export const a = 1' } }))
+  events.push(ev(seq++, 'tool/result', { message: { isError: false, toolCallId: 'edit-1', content: [] } }))
+  events.push(ev(seq++, 'tool/call', { callId: 'test-1', name: 'pwsh', arguments: { command: 'npm test' } }))
+  events.push(ev(seq++, 'tool/result', { message: { isError: false, toolCallId: 'test-1', content: [{ type: 'text', text: 'tests 15\nfail 0' }] } }))
+  events.push(ev(seq++, 'assistant/message', { message: { content: [{ type: 'text', text: finalText }] } }))
+  return events
+}
+
+test('a long verified task must end with a delivery summary', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const agent = { session: { id: 's-long-bare', snapshotEvents: () => longVerifiedTurn('已完成。') }, steer: async (m) => steered.push(m) }
+  await h.handler('agent/turn-stopping')({ agent, turn: 1 })
+  assert.equal(steered.length, 1)
+  assert.match(steered[0].content[0].text, /4 行交付摘要/)
+  assert.match(steered[0].content[0].text, /产物\/路径/)
+})
+
+test('a long verified task with change, command result and artifact path is not nudged', async () => {
+  const h = await makeHarness()
+  const steered = []
+  const finalText = '已完成。修改了 src/a.js，运行 npm test 15 项通过，产物路径 src/a.js。'
+  const agent = { session: { id: 's-long-summary', snapshotEvents: () => longVerifiedTurn(finalText) }, steer: async (m) => steered.push(m) }
   await h.handler('agent/turn-stopping')({ agent, turn: 1 })
   assert.equal(steered.length, 0)
 })
@@ -288,6 +459,7 @@ test('agent/pre-step translates the first user message through llm.stream', asyn
   assert.equal(requests[0].messages[0].content[0].text, '帮我修一下 slugify')
   assert.equal(requests[0].reasoningEffort, undefined)
   assert.equal(requests[0].maxTokens, 360)
+  assert.match(requests[0].system, /先复述/)
 })
 
 test('agent/pre-step includes the previous assistant question and options for a short reply', async () => {
