@@ -18,7 +18,7 @@
 export const name = 'dsh-poteto-gate'
 export const inject = ['commands', 'sessionProjections', 'llm']
 
-const VERSION = '0.6.1'
+const VERSION = '0.7.0'
 
 const TRANSLATE_MARK = '[土豆姐翻译]'
 const GATE_NUDGE_PREFIX = 'dsh-poteto-gate：'
@@ -26,6 +26,7 @@ const TRANSLATOR_PROMPT = [
   '你是「土豆姐（Poteto）翻译器」。你的唯一职责是把用户这条消息忠实、清楚地翻译成中文；用户原文本来就是中文时，几乎原样保留。',
   '只输出译文正文，不要前言，不要解释，不要改写成任务契约，不要使用「目标 / 完成判据 / 边界 / 先问 / 先复述」等模板。',
   '禁止添加用户没有说出的任何要求、步骤、约束、背景、提问或确认步骤；禁止写「等用户确认再执行」「请确认」「先问」「先复述」。',
+  '原文简短时译文也必须简短，不要把短回复扩写成任务书；原文里的数字、选项编号、路径和链接必须原样保留。',
   '上下文只用来理解指代和省略；用户是在回答上一句时，只翻译这一次的回答，不要重复或改写上一句的问题，也不要重新发明一个先问。',
   '保留专名、路径、数字、选项编号和用户语气；疑问仍是疑问，陈述和纠正仍是陈述。短答（如「继续」「对」「选 2」）不要扩写。',
   '全篇尽量短，不超过 240 个汉字。',
@@ -720,6 +721,20 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  function isSafeTranslation(original, translated) {
+    if (!translated || RISKY_TRANSLATION_RE.test(translated)) return false
+    const cleanOriginal = original.replace(/\s+/g, ' ').trim()
+    const clean = translated.replace(/\s+/g, ' ').trim()
+    // A short user reply must not balloon into an invented plan.
+    if (clean.length > cleanOriginal.length * 2 + 30) return false
+    const protectedTokens = original.match(/https?:\/\/[^\s]+|[A-Za-z]:\\[^\s]+|\b\d+(?:\.\d+)?\b/g) || []
+    for (const raw of protectedTokens) {
+      const token = raw.replace(/[),.;:!?，。；：！？]+$/u, '')
+      if (token && !clean.includes(token)) return false
+    }
+    return true
+  }
+
   async function requestTranslation(selection, text, context, signal) {
     try {
       if (!ctx.llm || typeof ctx.llm.stream !== 'function') return ''
@@ -735,9 +750,10 @@ export async function apply(ctx, config = {}) {
       if (signal) options.signal = signal
       const out = await collectTextFromStream(ctx.llm.stream(options))
       const translated = out.length > 1400 ? out.slice(0, 1400) : out
-      // The translator must not turn a message into a task contract or add a
-      // confirmation gate. If it does, fail open to the untouched user text.
-      return translated && !RISKY_TRANSLATION_RE.test(translated) ? translated : ''
+      // The translator must not turn a message into a task contract, add a
+      // confirmation gate, balloon a short reply, or drop protected facts.
+      // If it does, fail open to the untouched user text.
+      return isSafeTranslation(text, translated) ? translated : ''
     } catch {
       return ''
     }

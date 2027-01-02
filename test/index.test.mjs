@@ -579,6 +579,24 @@ test('agent/pre-step rejects translator output that adds questions, contracts or
   }
 })
 
+test('agent/pre-step rejects translation that balloons a short reply or drops numbers and paths', async () => {
+  const cases = [
+    ['继续', '继续。先等你确认，我再把第 4 项和第 5 项以外的全部工作做完，并检查所有插件和记忆。'],
+    ['检查 C:\\Ego\\profile，保留 4 和 5。', '检查 C:\\Ego\\profile，保留 4。'],
+    ['打开 https://github.com/yiang0011-eng/dsh-poteto-gate', '打开 GitHub 仓库。'],
+  ]
+  for (const [raw, bad] of cases) {
+    const h = await makeHarness({}, {
+      llmStream: () => (async function* () { yield { type: 'text-delta', text: bad } })(),
+    })
+    const user = userMessage('u-safe', raw)
+    const payload = { agent: { session: { id: 's-safe', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
+    const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+    assert.equal(decision.messages[0], user, 'unsafe translation must fail open to the raw user message')
+    assert.equal(decision.messages[0].content[0].text, raw)
+  }
+})
+
 test('client reads the potetoGate projection instead of a status command on mount', () => {
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   assert.match(source, /useProjection\('potetoGate'\)/)

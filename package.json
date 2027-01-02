@@ -1,6 +1,6 @@
 {
   "name": "dsh-poteto-gate",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "中文：土豆姐式证据门禁 + 中文翻译 + 动态工具裁剪：没有新验证，别说已完成。English: A Poteto-style evidence gate, Chinese translator and dynamic tool trimmer for DeepSeek Harness.",
   "license": "MIT",
   "repository": {
