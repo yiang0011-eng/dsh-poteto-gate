@@ -1,6 +1,6 @@
-# dsh-poteto-gate v0.6.0
+# dsh-poteto-gate v0.6.1
 
-A thin Poteto-style evidence gate for DeepSeek Harness. No permanent system prompt and no fixed prompt injection; the gate only speaks when a line is crossed. At the start there is also a background "Poteto prompt translator": the user says one sentence, a short LLM call rewrites it into a <=240-character task contract, and the agent starts.
+A thin Poteto-style evidence gate for DeepSeek Harness. No permanent system prompt and no fixed prompt injection; the gate only speaks when a line is crossed. At the start there is also a background Chinese translator: the user says one sentence, a short LLM call faithfully translates it (<=240 characters), with no task rewrite or added confirmation step, and the agent starts.
 
 ## The mechanism, distilled from Lauren Tan (@poteto)
 
@@ -32,10 +32,10 @@ New text written by write/edit/apply_patch is scanned for verification-bypass di
 
 ## 3. Opening translator (agent/pre-step)
 
-Whenever a new untranslated user message enters the model — at step 1 of a turn or at a later step when the user interjects mid-turn — one short non-reasoning LLM call rewrites the user's words into a <=240-character Poteto-style task contract: goal (outcome, not steps) / verifiable acceptance / boundaries / one question only if critical info is missing. Only messages with `source.kind === 'user'` are rewritten; system messages such as time-context, the gate's own `dsh-poteto-gate：…` nudges, and messages already carrying `[土豆姐翻译]` are untouched. On failure the original is let through. It writes no session events and shows no preview (it runs in the background). On by default; set `config.translator=false` to disable; `/poteto off` disables it too.
+Whenever a new untranslated user message enters the model — at step 1 of a turn or at a later step when the user interjects mid-turn — one short non-reasoning LLM call faithfully translates it into Chinese (<=240 characters), preserving proper names, paths, numbers, option numbers and tone; text already in Chinese is kept almost word for word. Only messages with `source.kind === 'user'` are translated; system messages such as time-context, the gate's own `dsh-poteto-gate：…` nudges, and messages already carrying `[土豆姐翻译]` are untouched. On failure the original is let through. It writes no session events and shows no preview (it runs in the background). On by default; set `config.translator=false` to disable; `/poteto off` disables it too.
 v0.5.2 fixes missed translations: previously only `step === 1` was handled, so a user message that interrupted the same turn and entered at step 2+ was committed raw; eligibility now follows "new untranslated user message entering the model" rather than the step number.
-When the user is answering the assistant's previous question or option (e.g. a bare "对" / "option 2"), the translator reads the last assistant text and the previous user message from session events as context, and prefixes the contract with an `已确认：…` line that restates the question and the chosen option (number + words) — instead of turning "对" into a context-free "goal: yes".
-v0.6.0 adds a "restate first" line to the contract: only for an ambiguous task, one spanning multiple steps, or one that changes multiple files — `先复述：动手前用一句话复述目标、流程和完成判据，等用户确认再执行。` Plain short tasks do not get it. It is an instruction to the agent, not a hard lock.
+Context is used only to resolve references and ellipsis. When the user is answering the assistant's previous question or option (e.g. a bare "对" / "option 2"), only this answer is translated: the prompt does not repeat the earlier question, invent a new "先问", or add an `已确认` prefix.
+v0.6.1 fixes translation drift: v0.6.0's prompt asked for a task contract with 先问/先复述/已确认, which in practice invented questions or confirmation gates. The prompt now only permits faithful translation, and code adds a deterministic guard `RISKY_TRANSLATION_RE`: an output containing contract headings, "等用户确认再执行" or "请确认" is discarded and the raw user message passes through untouched.
 
 ## 4. Dynamic trimming (v0.5.1, agent/inbox/inserted + agent/pre-step)
 
@@ -63,7 +63,7 @@ If the same mistake is corrected twice, move it down to a harder layer: a lint/t
 - Only a verification inside this turn after the last edit counts.
 - The evidence gate is heuristic: command keywords, failure signals and claim wording can miss unusual phrasing or over-flag a broad claim. It is a nudge, not a sandbox.
 - Never fires for a pure question turn with no edit.
-- The translator is a single LLM rewrite and can drop details; on failure the original text is passed through. It never touches the system prompt.
+- The translator is a single small LLM translation and can drop or blur details; v0.6.1 rejects template/confirmation phrasing and fails open to the raw message, but the guard is pattern-based. It never touches the system prompt.
 - Dynamic trimming relies on the selector and can keep or drop one tool by mistake; on failure it fails open, and a required tool that is not selected stays hidden, so use `/poteto off` or `dynamic=false` to turn it off.
 - `cua_run_code` is a DSH-registered PTC program entry and cannot be removed by `tools.restrict()`; under a PTC preset it remains on the tool list even for non-desktop tasks.
 - False positive: `/poteto off`, or set evidenceGate / bypassGate / translator / dynamic false in config.

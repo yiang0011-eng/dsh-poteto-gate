@@ -443,7 +443,7 @@ test('agent/pre-step translates the first user message through llm.stream', asyn
   const h = await makeHarness({}, {
     llmStream: (request) => (async function* () {
       requests.push(request)
-      yield { type: 'text-delta', text: '目标：修好 slugify。\n完成判据：node --test 全过。' }
+      yield { type: 'text-delta', text: '帮我修好 slugify。' }
       yield { type: 'finish', reason: 'stop' }
     })(),
   })
@@ -451,7 +451,7 @@ test('agent/pre-step translates the first user message through llm.stream', asyn
   const time = { id: 't1', role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: '<system-reminder>x</system-reminder>' }] }
   const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
   const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user, time] }))
-  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。\n完成判据：node --test 全过。')
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n帮我修好 slugify。')
   assert.equal(decision.messages[1], time)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].provider, 'magpie')
@@ -459,7 +459,9 @@ test('agent/pre-step translates the first user message through llm.stream', asyn
   assert.equal(requests[0].messages[0].content[0].text, '帮我修一下 slugify')
   assert.equal(requests[0].reasoningEffort, undefined)
   assert.equal(requests[0].maxTokens, 360)
-  assert.match(requests[0].system, /先复述/)
+  assert.match(requests[0].system, /唯一职责.*忠实/)
+  assert.doesNotMatch(requests[0].system, /先复述：只有任务模糊/)
+  assert.doesNotMatch(requests[0].system, /先问：任务必须知道/)
 })
 
 test('agent/pre-step includes the previous assistant question and options for a short reply', async () => {
@@ -467,7 +469,7 @@ test('agent/pre-step includes the previous assistant question and options for a 
   const h = await makeHarness({}, {
     llmStream: (request) => (async function* () {
       requests.push(request)
-      yield { type: 'text-delta', text: '已确认：用户选了第 2 项「用远程仓库」。\n目标：用远程仓库。' }
+      yield { type: 'text-delta', text: '选 2（远程仓库）。' }
       yield { type: 'finish', reason: 'stop' }
     })(),
   })
@@ -485,8 +487,9 @@ test('agent/pre-step includes the previous assistant question and options for a 
   assert.match(sent, /1\. 用本地 Magpie/)
   assert.match(sent, /2\. 用远程仓库/)
   assert.match(sent, /【用户这次的回复】\n选 2/)
-  assert.match(requests[0].system, /已确认/)
-  assert.match(decision.messages[0].content[0].text, /已确认/)
+  assert.match(decision.messages[0].content[0].text, /选 2（远程仓库）/)
+  assert.doesNotMatch(requests[0].system, /先复述：只有任务模糊/)
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n选 2（远程仓库）。')
 })
 
 test('agent/pre-step translates a mid-turn user interjection at a later step', async () => {
@@ -494,7 +497,7 @@ test('agent/pre-step translates a mid-turn user interjection at a later step', a
   const h = await makeHarness({}, {
     llmStream: (request) => (async function* () {
       requests.push(request)
-      yield { type: 'text-delta', text: '目标：把 Magpie 插件更新纳入这条签到线路。\n完成判据：新机制说明已更新。' }
+      yield { type: 'text-delta', text: '把 Magpie 里的插件以及 Magpie 最新版本的说明纳入这条签到线路。' }
     })(),
   })
   const session = {
@@ -512,7 +515,7 @@ test('agent/pre-step translates a mid-turn user interjection at a later step', a
 
   assert.equal(requests.length, 1, 'the interjection must reach the translator even though step is not 1')
   assert.match(requests[0].messages[0].content[0].text, /插件包括 Magpie 里的插件/)
-  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：把 Magpie 插件更新纳入这条签到线路。\n完成判据：新机制说明已更新。')
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n把 Magpie 里的插件以及 Magpie 最新版本的说明纳入这条签到线路。')
   assert.equal(interjection.content[0].text, '插件包括 Magpie 里的插件，以及 Magpie 最新版本的说明。', 'the original message object must not be mutated')
 
   const replay = await h.handler('agent/pre-step')(
@@ -526,13 +529,13 @@ test('agent/pre-step translates a mid-turn user interjection at a later step', a
 test('agent/pre-step skips non-user, gate nudge and already translated messages and can be disabled', async () => {
   let calls = 0
   const h = await makeHarness({}, {
-    llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: '目标：x' } })(),
+    llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: 'x' } })(),
   })
   const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话' }] }
   const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 2, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
   const translated = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
   assert.equal(calls, 1)
-  assert.equal(translated.messages[0].content[0].text, '[土豆姐翻译]\n目标：x')
+  assert.equal(translated.messages[0].content[0].text, '[土豆姐翻译]\nx')
 
   const already = { ...user, id: 'done', content: [{ type: 'text', text: '[土豆姐翻译]\n目标：旧任务。' }] }
   const other = { ...user, source: { kind: 'time-context' } }
@@ -553,6 +556,27 @@ test('agent/pre-step falls back to the original message when the translation cal
   const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 8, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
   const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
   assert.equal(decision.messages[0], user)
+})
+
+test('agent/pre-step rejects translator output that adds questions, contracts or a confirmation gate', async () => {
+  const badOutputs = [
+    '目标：删除新安装的 Ego 浏览器。\n完成判据：删后找不到。\n先问：要删除哪个安装位置？',
+    '先复述：动手前用一句话复述目标、流程和完成判据，等用户确认再执行。\n删除新装的 Ego。',
+    '已确认：用户选第 1 项。\n目标：删除新装的 Ego。',
+    '请先确认：你说的是不是新装的那个？',
+  ]
+  for (const bad of badOutputs) {
+    let calls = 0
+    const h = await makeHarness({}, {
+      llmStream: () => (async function* () { calls++; yield { type: 'text-delta', text: bad } })(),
+    })
+    const user = userMessage('u1', '删除新装的 Ego 浏览器，第 4 项不做，第 5 项不做。')
+    const payload = { agent: { session: { id: 's1', snapshotEvents: () => [] } }, messages: [user], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'p', model: 'm' } }
+    const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [user] }))
+    assert.equal(calls, 1)
+    assert.equal(decision.messages[0], user, 'risky translation must fail open to the raw user message')
+    assert.equal(decision.messages[0].content[0].text, '删除新装的 Ego 浏览器，第 4 项不做，第 5 项不做。')
+  }
 })
 
 test('client reads the potetoGate projection instead of a status command on mount', () => {
@@ -625,7 +649,7 @@ async function dynamicHarness(selectorJson) {
       if (String(request.system || '').includes('工具裁剪器')) {
         yield { type: 'text-delta', text: typeof selectorJson === 'function' ? selectorJson(request) : selectorJson }
       } else {
-        yield { type: 'text-delta', text: '目标：修好 slugify。' }
+        yield { type: 'text-delta', text: '帮我修好 slugify。' }
       }
     })(),
   })
@@ -653,9 +677,9 @@ test('dynamic trim translates once, restricts tools, and trims the skill catalog
   await pending()
 
   assert.equal(requests.length, 2)
-  assert.match(requests[0].system, /提示词翻译器/)
+  assert.match(requests[0].system, /翻译器/)
   assert.match(requests[1].system, /工具裁剪器/)
-  assert.match(requests[1].messages[0].content[0].text, /目标：修好 slugify。/)
+  assert.match(requests[1].messages[0].content[0].text, /帮我修好 slugify。/)
   assert.match(requests[1].messages[0].content[0].text, /- read/)
   assert.deepEqual(agent.restricted, [{ deny: ['web_search'] }])
 
@@ -663,7 +687,7 @@ test('dynamic trim translates once, restricts tools, and trims the skill catalog
   const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
   const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalog] }))
   assert.equal(requests.length, 2, 'the cached translation must be reused on step 1')
-  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。')
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n帮我修好 slugify。')
   assert.deepEqual(decision.messages[1].source.entries, [{ name: 'alpha', description: 'A' }])
   assert.match(decision.messages[1].content[0].text, /- `alpha`: A/)
   assert.doesNotMatch(decision.messages[1].content[0].text, /beta/)
@@ -687,7 +711,7 @@ test('dynamic trim fails open when the selector output is unusable', async () =>
   const catalog = catalogMessage()
   const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: { provider: 'magpie', model: 'group/test' } }
   const decision = await h.handler('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [message, catalog] }))
-  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n目标：修好 slugify。')
+  assert.equal(decision.messages[0].content[0].text, '[土豆姐翻译]\n帮我修好 slugify。')
   assert.equal(decision.messages[1], catalog)
   const status = h.command('poteto').handler({ rawInput: '', agent })
   assert.match(status.text, /裁剪 0 次[^\n]*失败 1/)

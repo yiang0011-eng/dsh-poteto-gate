@@ -2,11 +2,11 @@
 
 ## 中文版简介
 
-**dsh-poteto-gate** 是面向 DeepSeek Harness（DSH）的土豆姐式轻薄证据门禁插件：不注入常驻 system prompt，只在越线时发声——改完没做新验证、只写测试没跑、用普通测试冒充性能/视觉证据，或长任务只说「已完成」不给交付摘要时轻推一句，并拦下新代码中的验证绕过指令；明确说「未验证」「无法复现」「风险太大」是合法停线出口。每条新的用户消息（包括同一轮插话）进入模型前，用一次短 LLM 调用改写成不超过 240 字的任务契约，同时按首个任务裁剪本次实际需要的工具与 Skill。
+**dsh-poteto-gate** 是面向 DeepSeek Harness（DSH）的土豆姐式轻薄证据门禁插件：不注入常驻 system prompt，只在越线时发声——改完没做新验证、只写测试没跑、用普通测试冒充性能/视觉证据，或长任务只说「已完成」不给交付摘要时轻推一句，并拦下新代码中的验证绕过指令；明确说「未验证」「无法复现」「风险太大」是合法停线出口。每条新的用户消息（包括同一轮插话）进入模型前，用一次短 LLM 调用忠实翻译成中文，同时按首个任务裁剪本次实际需要的工具与 Skill。
 
 ## English Introduction
 
-**dsh-poteto-gate** is a thin Poteto-style evidence gate for DeepSeek Harness (DSH). It injects no permanent system prompt and stays quiet until a line is crossed: it nudges a turn that claims "done" without fresh matching evidence — no verification after an edit, tests written but not run, ordinary tests passed off as performance or visual proof, or a long task with no delivery summary — blocks new code that bypasses verification, and treats "unverified", "cannot reproduce" and "too risky" as legitimate stop-line exits. One short LLM call rewrites each new user message (including a mid-turn interjection) into a task contract of at most 240 characters, while trimming the tools and skills the first task actually needs.
+**dsh-poteto-gate** is a thin Poteto-style evidence gate for DeepSeek Harness (DSH). It injects no permanent system prompt and stays quiet until a line is crossed: it nudges a turn that claims "done" without fresh matching evidence — no verification after an edit, tests written but not run, ordinary tests passed off as performance or visual proof, or a long task with no delivery summary — blocks new code that bypasses verification, and treats "unverified", "cannot reproduce" and "too risky" as legitimate stop-line exits. One short LLM call faithfully translates each new user message (including a mid-turn interjection) into Chinese, while trimming the tools and skills the first task actually needs.
 
 ## What it does
 
@@ -15,7 +15,7 @@
 - **Stop-line exits and independent review**: "未验证 / 无法复现 / 不是 bug / 风险太大" are explicit legal conclusions, so the gate does not push for a fake completion. A high-risk change (login, permissions, sync, delete, migration, release, security, ...) adds a hint to get an independent review from another model or an agent that did not implement it; the plugin never spawns one automatically.
 - **Long-task delivery summary**: after a long turn (8+ tool calls), a verified "done" must include a short delivery summary: what changed, what command ran and its result, the artifact/path, and what remains unverified.
 - **Anti-bypass gate** (`tools/pre-execute`): deny new code that writes `@ts-ignore`, `eslint-disable`, `type: ignore`, `test.skip`, `--no-verify`, etc. instead of fixing the cause.
-- **Translator** (`agent/pre-step`): whenever a new untranslated user message enters the model — at step 1 or at a later step of the same turn — rewrite it into a ≤240-character `目标 / 完成判据 / 边界 / 先问` task contract. A short reply to a previous question keeps context and starts with `已确认：…`. For ambiguous, multi-step or multi-file tasks the contract adds `先复述：…` and asks the agent to restate goal, flow and acceptance criteria and wait for confirmation; simple short tasks do not get this line. System notices, the gate's own `dsh-poteto-gate：…` nudges and messages already carrying `[土豆姐翻译]` are left alone. Failures pass the original through untouched.
+- **Translator** (`agent/pre-step`): whenever a new untranslated user message enters the model — at step 1 or at a later step of the same turn — faithfully translate it into Chinese, preserving proper names, paths, numbers, option numbers and tone. Short replies stay short; context is used only to understand reference, never to invent a question, requirement or confirmation step. System notices, the gate's own `dsh-poteto-gate：…` nudges and messages already carrying `[土豆姐翻译]` are left alone. v0.6.1 adds a deterministic guard: if the model output contains task-contract headings or asks for confirmation, discard it and pass the original through untouched.
 - **Dynamic tool and skill trimming** (`agent/inbox/inserted` + `agent/pre-step`, v0.5.0+, experimental): on the first task of a new session, hold the turn and ask a small selector for the minimal tool/skill set, restrict the rest with `agent.ctx.tools.restrict({ deny })`, and trim the skill catalog at step 1. Fail-open; it runs once per session so the tool prefix and prompt cache stay stable.
 - **Switch and ledger**: `/poteto on|off|reset|状态` or the **Potato** button in the composer. Per-session state persists through the `potetoGate` projection.
 
@@ -27,7 +27,7 @@ If the same mistake has been corrected twice, fix the layer instead of repeating
 
 ## Status
 
-- Plugin version: **0.6.0**
+- Plugin version: **0.6.1**
 - DeepSeek Harness: tested on **0.4.0-rc.2**; engine range `>=0.3.0-rc.5 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`.
 - Not yet published to npm.
 
@@ -35,7 +35,7 @@ If the same mistake has been corrected twice, fix the layer instead of repeating
 
 - The gates are heuristic: they look for known shell verification keywords and a short list of bypass spellings; there is no semantic analysis.
 - The translator and selector are single small LLM calls. They can drop details or keep/drop a tool by mistake; failures fail open.
-- The `先复述` line is an instruction injected by the translator, not a hard lock; the evidence gate is also a nudge, not a sandbox. Heuristic claim detection can miss unusual wording or flag an over-broad claim.
+- The translator is still a single small LLM call and can drop or blur details; v0.6.1 rejects task-contract/confirmation phrasing and fails open to the raw message, but the guard is pattern-based. The evidence gate is also a nudge, not a sandbox. Heuristic claim detection can miss unusual wording or flag an over-broad claim.
 - `cua_run_code` is a PTC program entry registered by DSH itself. Under a PTC preset, `tools.restrict()` cannot remove it; the v0.5.1 filter only removes it from the selected set, so the entry (and its computer-use description) can still remain on the tool list. Use a non-PTC preset, or `/poteto off` / `dynamic=false`, if that matters.
 - The evidence/bypass gates themselves showed no token or speed gain in a small A/B test; their value is catching unverified "done" claims and verification-bypass instructions.
 

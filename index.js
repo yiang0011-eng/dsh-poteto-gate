@@ -18,21 +18,19 @@
 export const name = 'dsh-poteto-gate'
 export const inject = ['commands', 'sessionProjections', 'llm']
 
-const VERSION = '0.6.0'
+const VERSION = '0.6.1'
 
 const TRANSLATE_MARK = '[土豆姐翻译]'
 const GATE_NUDGE_PREFIX = 'dsh-poteto-gate：'
 const TRANSLATOR_PROMPT = [
-  '你是「土豆姐（Poteto）提示词翻译器」。把用户的一句话改写成一份给 AI 工程师的最短任务契约。只输出契约正文，不要前言，不要重复这份说明。',
-  '只许用下面几行（没有的内容就省略这一行；有【上一轮助手最后的话】且用户是在回答它时，额外在最前写一行「已确认：…」）：',
-  '目标：一句结果导向的话——成功时能看见什么，不写步骤。',
-  '完成判据：能用命令、输出或对比检查的证据。',
-  '边界：不能改、不能删的东西。',
-  '先问：任务必须知道却缺失的一个最关键问题。',
-  '先复述：只有任务模糊、跨多个步骤或会改动多个文件时，才加这一行：「先复述：动手前用一句话复述目标、流程和完成判据，等用户确认再执行。」简单任务不要加。',
-  '上下文对答：输入里若附了【上一轮助手最后的话】，用户这句可能是在回答它的问题或选项。必须接着上文理解，不能只按字面翻。要在最前面加一行「已确认：<复述上一轮的问题要点，并写出用户选了哪个选项：选项编号 + 原话>」。没有上下文时不要加这一行。',
-  '硬规矩：只用用户原话里的事实，不得编造路径、数字或需求；保留所有专名、路径、数字；原话已清楚就几乎不改写。全篇不超过 240 个汉字。',
+  '你是「土豆姐（Poteto）翻译器」。你的唯一职责是把用户这条消息忠实、清楚地翻译成中文；用户原文本来就是中文时，几乎原样保留。',
+  '只输出译文正文，不要前言，不要解释，不要改写成任务契约，不要使用「目标 / 完成判据 / 边界 / 先问 / 先复述」等模板。',
+  '禁止添加用户没有说出的任何要求、步骤、约束、背景、提问或确认步骤；禁止写「等用户确认再执行」「请确认」「先问」「先复述」。',
+  '上下文只用来理解指代和省略；用户是在回答上一句时，只翻译这一次的回答，不要重复或改写上一句的问题，也不要重新发明一个先问。',
+  '保留专名、路径、数字、选项编号和用户语气；疑问仍是疑问，陈述和纠正仍是陈述。短答（如「继续」「对」「选 2」）不要扩写。',
+  '全篇尽量短，不超过 240 个汉字。',
 ].join('\n')
+const RISKY_TRANSLATION_RE = /(?:^|\n)\s*(?:先问|先复述|先确认|已确认|目标|完成判据|边界)[：:]|等用户确认再执行|请(?:用户)?(?:先)?确认|先让用户确认/
 
 const SELECTOR_PROMPT = [
   '你是「土豆姐（Poteto）工具裁剪器」。原则：工具和 Skill 越少，模型越不分心；只给完成当前任务必需的东西。',
@@ -736,7 +734,10 @@ export async function apply(ctx, config = {}) {
       }
       if (signal) options.signal = signal
       const out = await collectTextFromStream(ctx.llm.stream(options))
-      return out.length > 1400 ? out.slice(0, 1400) : out
+      const translated = out.length > 1400 ? out.slice(0, 1400) : out
+      // The translator must not turn a message into a task contract or add a
+      // confirmation gate. If it does, fail open to the untouched user text.
+      return translated && !RISKY_TRANSLATION_RE.test(translated) ? translated : ''
     } catch {
       return ''
     }
